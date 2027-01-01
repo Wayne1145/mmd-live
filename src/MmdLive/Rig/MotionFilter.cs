@@ -16,8 +16,9 @@ internal struct OneEuro
     static float Alpha(float cutoff, float dt) => 1 / (1 + 1 / (2 * MathF.PI * cutoff * dt));
 
     // Filters one channel. `rate` is the channel's speed in its own units per second, measured
-    // over the whole landmark so x and y share one cutoff.
-    public float Step(float raw, float dt, float minCutoff, float beta, float rate)
+    // over the whole landmark so x and y share one cutoff. `lead` extrapolates the smoothed
+    // value that many seconds ahead; a still channel has no velocity, so it stays still.
+    public float Step(float raw, float dt, float minCutoff, float beta, float rate, float lead)
     {
         if (!primed || !float.IsFinite(value))
         {
@@ -25,25 +26,45 @@ internal struct OneEuro
             return raw;
         }
         speed += Alpha(1, dt) * (rate - speed);
+        float before = value;
         value += Alpha(minCutoff + beta * speed, dt) * (raw - value);
-        return value;
+        return value + (value - before) / dt * lead;
     }
 }
 
-internal readonly record struct FilterTuning(float MinCutoff, float Beta, float DepthCutoff);
+internal readonly record struct FilterTuning(
+    float MinCutoff,
+    float Beta,
+    float DepthCutoff,
+    float Lead = 0,
+    float DepthLead = 0
+);
 
 // Smooths landmarks between the tracker and the solver. Raw MediaPipe output is noisy frame to
 // frame, and its depth flips sign: a wrist reads 30 cm in front of the shoulder, then 30 cm
 // behind. The solver follows every target at its turn limit, so unfiltered noise shows as the
 // avatar snapping around. Filtering here keeps the tracker's own output raw for the preview.
-internal sealed class MotionFilter
+internal sealed partial class MotionFilter
 {
     // Image points are measured in image heights so the tuning does not depend on resolution.
     // Tuned with `jitter` on a waving clip. Body and world use low beta: MediaPipe depth flips
     // look like very fast motion, and a high beta would let exactly those flips through.
-    internal static readonly FilterTuning Body = new(.5f, .5f, .2f);
-    internal static readonly FilterTuning Face = new(2f, 6f, .8f);
+    // The leads make up for the delay of the filters and of the easing between samples.
+    internal static readonly FilterTuning Body = new(.5f, .5f, .2f, Lead: .033f);
+    // Face depth carries the head turn and, unlike body depth, does not flip.
+    internal static readonly FilterTuning Face = new(2f, 6f, 4f, Lead: .033f, DepthLead: .033f);
     internal static readonly FilterTuning Hands = new(2.2f, 8f, .8f);
+    // A hand leads as one rigid piece, by its mean palm velocity. Extrapolating its points one by
+    // one amplified their noise into a trembling wrist.
+    const float HandLead = .05f;
+    static readonly int[] Palm =
+    [
+        HandLandmark.Wrist,
+        HandLandmark.IndexBase,
+        HandLandmark.MiddleBase,
+        HandLandmark.RingBase,
+        HandLandmark.LittleBase,
+    ];
     // World landmarks are meters around the hips. Their depth is the least stable channel.
     internal static readonly FilterTuning World = new(.3f, .3f, .15f);
 
@@ -101,9 +122,9 @@ internal sealed class MotionFilter
                 float depthRate = last.Length == raw.Length ? Math.Abs(p.Z - last[i].Z) / dt : 0;
                 result[i] =
                     new Vector3(
-                        x[i].Step(p.X, dt, t.MinCutoff, t.Beta, rate),
-                        y[i].Step(p.Y, dt, t.MinCutoff, t.Beta, rate),
-                        z[i].Step(p.Z, dt, t.DepthCutoff, t.Beta, depthRate)
+                        x[i].Step(p.X, dt, t.MinCutoff, t.Beta, rate, t.Lead),
+                        y[i].Step(p.Y, dt, t.MinCutoff, t.Beta, rate, t.Lead),
+                        z[i].Step(p.Z, dt, t.DepthCutoff, t.Beta, depthRate, t.DepthLead)
                     ) * unit;
             }
             last = raw.Select(p => p / unit).ToArray();
@@ -114,11 +135,7 @@ internal sealed class MotionFilter
     readonly PointSet body = new(),
         world = new(),
         face = new();
-    readonly PointSet[] hands = [new(), new()];
-    // The hand detector drops a blurred hand or a fist for a few frames and finds it again.
-    // Holding the last hand that long keeps the arm and fingers from flicking to rest and back.
-    const int HandHoldSamples = 6;
-
+    readonly HandTrack[] hands = [new(), new()];
     // Pose arm landmarks for one side, as offsets from the performer's left-side index.
     static readonly int[] ArmLandmarks =
     [
@@ -128,8 +145,6 @@ internal sealed class MotionFilter
         PoseLandmark.LeftIndex,
         PoseLandmark.LeftThumb,
     ];
-    readonly Hand?[] lastHand = new Hand?[2];
-    readonly int[] missing = new int[2];
     float[] held = [];
 
     public void Reset()
@@ -139,8 +154,6 @@ internal sealed class MotionFilter
         face.Reset();
         foreach (var h in hands)
             h.Reset();
-        Array.Clear(lastHand);
-        Array.Clear(missing);
         held = [];
     }
 
@@ -154,28 +167,21 @@ internal sealed class MotionFilter
         float unit = Math.Max(1, raw.Height);
         var visibility = Gate(raw);
         var filteredHands = new List<Hand>(2);
-        bool[] present = new bool[2];
-        foreach (var h in ConsistentSides(raw.Hands))
-        {
-            int side = h.Left ? 0 : 1;
-            present[side] = true;
-            missing[side] = 0;
-            var smooth = h with { Points = hands[side].Step(h.Points, dt, unit, Hands) };
-            lastHand[side] = smooth;
-            filteredHands.Add(smooth);
-        }
+        var detected = ConsistentSides(raw.Hands).ToList();
         for (int side = 0; side < 2; side++)
         {
-            if (present[side] || lastHand[side] is not { } last)
-                continue;
-            if (++missing[side] <= HandHoldSamples)
-                filteredHands.Add(last with { Held = true });
-            else
-            {
-                // A hand that stayed away starts fresh when it returns, possibly somewhere else.
-                hands[side].Reset();
-                lastHand[side] = null;
-            }
+            var track = hands[side];
+            Vector2? pose =
+                visibility.Length == PoseLandmark.Count && visibility[PoseLandmark.LeftWrist + side] > 0
+                    ? XY(raw.Body[PoseLandmark.LeftWrist + side])
+                    : null;
+            var seen = detected.Find(h => h.Left == (side == 0));
+            var hand =
+                seen != null && track.Accepts(seen)
+                    ? track.Seen(seen, dt, unit, pose)
+                    : track.Missed(dt, pose, raw.Width, raw.Height);
+            if (hand != null)
+                filteredHands.Add(hand);
         }
         // Gate returns its own array (and sizes `held`) whenever there is a full pose.
         if (
@@ -221,7 +227,7 @@ internal sealed class MotionFilter
         {
             // Keep the label that continues a hand from the previous sample, else the stronger.
             float Continuity(Hand h) =>
-                lastHand[h.Left ? 0 : 1] is { } last
+                this.hands[h.Left ? 0 : 1].Last is { } last
                     ? Vector2.Distance(Wrist(last), Wrist(h)) / Palm(h)
                     : float.PositiveInfinity;
             hands = [hands.OrderBy(Continuity).ThenByDescending(h => h.Confidence).First()];
@@ -233,7 +239,8 @@ internal sealed class MotionFilter
                 other = 1 - side;
             float Gap(Hand? last) =>
                 last is null ? float.PositiveInfinity : Vector2.Distance(Wrist(last), Wrist(h));
-            if (Gap(lastHand[other]) < Palm(h) * 1.5f && Gap(lastHand[other]) < Gap(lastHand[side]))
+            var (theirs, ours) = (Gap(this.hands[other].Last), Gap(this.hands[side].Last));
+            if (theirs < Palm(h) * 1.5f && theirs < ours)
                 hands[0] = h with { Left = other == 0 };
         }
         return hands;

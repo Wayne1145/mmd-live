@@ -2,6 +2,12 @@
   "version": 1,
   "dependencies": {
     "net11.0-windows7.0": {
+      "BulletSharp.x64": {
+        "type": "Direct",
+        "requested": "[0.12.0, )",
+        "resolved": "0.12.0",
+        "contentHash": "tKh8hq5vasgumQgyGBXSXMhqzipFCo0+EITZ3L9ZM3YaKAZUBDSVCCNyNuhvri/Q62Rs0qNFKtUaRjuQ0NEuKg=="
+      },
       "Microsoft.ML.OnnxRuntime.DirectML": {
         "type": "Direct",
         "requested": "[1.24.4, )",

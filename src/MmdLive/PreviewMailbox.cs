@@ -67,7 +67,38 @@ internal sealed class PreviewMailbox : IDisposable
         }
     }
 
-    public static Bitmap Downsample(Mat bgr, int maxSide = 720)
+    // Scales the frame to the exact size it is drawn at. This runs on the tracking thread:
+    // letting GDI+ scale on the UI thread took ~30 ms a frame and halved the avatar's frame rate.
+    public static Bitmap FitTo(Mat bgr, System.Drawing.Size area)
+    {
+        var box = TrackingPreview.Fit(new(PointF.Empty, area), bgr.Width, bgr.Height);
+        int w = Math.Max(1, (int)MathF.Round(box.Width)),
+            h = Math.Max(1, (int)MathF.Round(box.Height));
+        var bitmap = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        try
+        {
+            var bits = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, bitmap.PixelFormat);
+            try
+            {
+                using var sized = new Mat();
+                Cv2.Resize(bgr, sized, new OpenCvSharp.Size(w, h));
+                using var target = Mat.FromPixelData(h, w, MatType.CV_8UC4, bits.Scan0, bits.Stride);
+                Cv2.CvtColor(sized, target, ColorConversionCodes.BGR2BGRA);
+            }
+            finally
+            {
+                bitmap.UnlockBits(bits);
+            }
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+    }
+
+    public static Bitmap Downsample(Mat bgr, int maxSide)
     {
         float scale = Math.Min(1f, (float)maxSide / Math.Max(bgr.Width, bgr.Height));
         int w = Math.Max(1, (int)MathF.Round(bgr.Width * scale));

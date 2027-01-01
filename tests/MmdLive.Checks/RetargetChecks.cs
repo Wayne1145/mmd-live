@@ -87,6 +87,7 @@ internal static class RetargetChecks
             "empty frame must clear active bones during relaxation"
         );
         LiveContinuity(rig, sample);
+        ElbowFalls(rig, sample);
         long now = Stopwatch.GetTimestamp(),
             old = now - Stopwatch.Frequency;
         Check(
@@ -94,6 +95,41 @@ internal static class RetargetChecks
                 && !new InputSample(sample, old, true).Expired(now),
             "stalled live input expires while a still photograph remains valid"
         );
+    }
+
+    // An elbow that was up when it left the picture must come down again under a raised hand.
+    static void ElbowFalls(AvatarRig rig, Motion motion)
+    {
+        rig.ResetLiveTracking();
+        int shoulder = rig.Model.Bones.FindIndex(b => b.Name == "左腕"),
+            elbow = rig.Model.Bones.FindIndex(b => b.Name == "左ひじ");
+        float Drop()
+        {
+            var top = Vector3.Transform(rig.Model.Bones[shoulder].Position, rig.Skin[shoulder]);
+            var joint = Vector3.Transform(rig.Model.Bones[elbow].Position, rig.Skin[elbow]);
+            return (top.Y - joint.Y) / Vector3.Distance(top, joint);
+        }
+        // Fingers up, wrist below and beside the shoulder.
+        var hand = Enumerable.Range(0, 21).Select(i => new Vector3(415 + i % 4, 262 - 3 * i, -i)).ToArray();
+        var raised = (Vector3[])motion.Body.Clone();
+        raised[13] = new(465, 205, -900);
+        var hidden = (float[])motion.Visibility.Clone();
+        hidden[13] = 0;
+        long stamp = 0;
+        void Play(Motion m)
+        {
+            for (int i = 0; i < 30; i++)
+                rig.ApplySample(new InputSample(m, stamp += Stopwatch.Frequency / 30), false, stamp);
+        }
+        var up = motion with { Body = raised, Hands = [new(true, 1, hand)] };
+        Play(up);
+        float before = Drop();
+        Play(up with { Visibility = hidden });
+        Check(
+            before < .3f && Drop() > .5f,
+            $"an elbow out of view must fall below the shoulder: {before:0.00} then {Drop():0.00}"
+        );
+        rig.ResetLiveTracking();
     }
 
     static void LiveContinuity(AvatarRig rig, Motion motion)
@@ -121,6 +157,10 @@ internal static class RetargetChecks
         var reverse = (Vector3[])palm.Clone();
         (reverse[5], reverse[17]) = (reverse[17], reverse[5]);
         var turned = WithPalm(reverse);
+        var kept = Rotation();
+        for (int i = 0; i < 5; i++)
+            rig.ApplySample(Frame(turned), false, stamp);
+        Check(Angle(kept, Rotation()) < 2, "a palm that flips within one sample is a misdetection");
         var reacquired = Frame(turned);
         var before = Rotation();
         rig.ApplySample(reacquired, false, stamp);
@@ -210,7 +250,7 @@ internal static class RetargetChecks
         var rig = new AvatarRig(model);
         using var input = new MotionInput(Rendering.GraphicsAdapter.List().First().Index)
         {
-            PreviewVisible = true,
+            PreviewArea = new(new(still.Width, still.Height)),
         };
         await input.Start(new(SourceKind.Video, file));
         var clock = Stopwatch.StartNew();

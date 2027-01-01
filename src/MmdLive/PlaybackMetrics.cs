@@ -92,6 +92,23 @@ internal static class RenderClock
         uint flags
     );
 
+    [DllImport("winmm.dll")]
+    static extern uint timeBeginPeriod(uint ms);
+
+    // Windows otherwise wakes a waiting thread only every 15.6 ms, about one frame too late.
+    // The setting ends with the process.
+    internal static void Sharpen() => timeBeginPeriod(1);
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmFlush();
+
+    // Returns when the desktop has shown a frame, so that what is drawn next moves evenly.
+    internal static void WaitForScreen()
+    {
+        if (DwmFlush() != 0)
+            Wait(16);
+    }
+
     internal static bool HasMessages() => PeekMessage(out _, 0, 0, 0, 0);
 
     internal static void Wait(int ms) => MsgWaitForMultipleObjectsEx(0, 0, (uint)ms, 0x4ff, 4);

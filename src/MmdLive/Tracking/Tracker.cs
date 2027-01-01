@@ -137,7 +137,20 @@ internal sealed class Tracker : IDisposable
         var whole = Crop.Whole(image);
         bool refresh = frames++ % PersonRescanInterval == 0;
         var (body, visible, world) = GetBody(image, whole, refresh);
-        var (face, blend) = GetFace(image, whole, body, visible);
+        // Face and hands use separate models and only read the body, so they run side by side.
+        // Without a body the face has to come first, because it can locate one.
+        var early = body.Length > 0 ? Task.Run(() => GetHands(image, whole, body, visible)) : null;
+        Vector3[] face;
+        float[] blend;
+        try
+        {
+            (face, blend) = GetFace(image, whole, body, visible);
+        }
+        finally
+        {
+            // The caller disposes the image, so the hands must be done even after a failure.
+            early?.ContinueWith(_ => { }, TaskContinuationOptions.ExecuteSynchronously).Wait();
+        }
         if (body.Length == 0 && face.Length == FaceLandmark.Count)
         {
             var chin = XY(face[FaceLandmark.Chin]);
@@ -154,7 +167,7 @@ internal sealed class Tracker : IDisposable
                 (body, visible, world) = GetBody(image, whole, false);
             }
         }
-        var hands = GetHands(image, whole, body, visible);
+        var hands = early?.GetAwaiter().GetResult() ?? GetHands(image, whole, body, visible);
         return new(
             image.Width,
             image.Height,
@@ -208,21 +221,19 @@ internal sealed class Tracker : IDisposable
         return (points, vis, world);
     }
 
+    Crop? DetectFace(Mat image, Crop search, float threshold)
+    {
+        var d = BlazeDetector.Find(faceDetector, image, search, true, threshold, 1).FirstOrDefault();
+        if (d is null)
+            return null;
+        var eyes = d.Marks[1] - d.Marks[0];
+        return new(d.Center, Math.Max(d.Size.X, d.Size.Y) * 1.5f, MathF.Atan2(eyes.Y, eyes.X));
+    }
+
     IEnumerable<Crop> FaceCandidates(Mat image, Crop whole, Vector3[] body, float[] visible)
     {
         if (faceRegion is Crop tracked)
             yield return tracked;
-
-        Crop? Detect(Crop search, float threshold)
-        {
-            var d = BlazeDetector
-                .Find(faceDetector, image, search, true, threshold, 1)
-                .FirstOrDefault();
-            if (d is null)
-                return null;
-            var eyes = d.Marks[1] - d.Marks[0];
-            return new(d.Center, Math.Max(d.Size.X, d.Size.Y) * 1.5f, MathF.Atan2(eyes.Y, eyes.X));
-        }
 
         // At full-body distances the global 128px detector can mistake clothing for a face.
         // Validate each proposal with the mesh before it can displace the tracked performer.
@@ -235,14 +246,16 @@ internal sealed class Tracker : IDisposable
             if (headWidth > 4)
             {
                 var nose = XY(body[PoseLandmark.Nose]);
-                if (Detect(new(nose, headWidth * 3.4f), .48f) is Crop head)
+                if (DetectFace(image, new(nose, headWidth * 3.4f), .48f) is Crop head)
                     yield return head;
                 yield return new(nose, headWidth * 2.1f);
             }
         }
-        if (Detect(whole, .55f) is Crop global)
+        if (DetectFace(image, whole, .55f) is Crop global)
             yield return global;
     }
+
+    const float ClearFace = 8;
 
     (Vector3[], float[]) GetFace(Mat image, Crop whole, Vector3[] body, float[] visible)
     {
@@ -252,6 +265,10 @@ internal sealed class Tracker : IDisposable
                 continue;
             var raw = mesh.Image(image, c, false, "Identity", "Identity_1");
             if (BlazeDetector.Sigmoid(raw[1][0]) < .55f)
+                continue;
+            // The mesh also fits covered faces. Clear faces score 14 to 26 and a covered one about
+            // 5, but so do real faces in blurred video, so ask the detector about the doubtful ones.
+            if (raw[1][0] < ClearFace && DetectFace(image, c with { Side = c.Side * 1.6f }, .5f) is null)
                 continue;
             var points = Project(raw[0], c, mesh.Size, 3, FaceLandmark.Count);
             if (

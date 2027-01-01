@@ -61,7 +61,7 @@
 
 ## 角色抖动
 
-`jitter` 把观测按 30 fps 输入、60 Hz 渲染送入直播解算器，统计上半身、头、双臂各关节每秒转过的角度、单帧超过 8° 的跳变次数和来回反向的次数，以及模型腕点和真人手腕的距离。加 `--frames <目录>` 会把每一帧角色渲染成 PNG，可以用 ffmpeg 和输入视频拼成对照片段直接观看。
+`jitter` 把观测按 30 fps 输入、60 Hz 渲染送入直播解算器，统计上半身、头、双臂各关节每秒转过的角度、单帧超过 8° 的跳变次数和来回反向的次数，以及模型腕点和真人手腕的距离。`arms` 一行是举手时小臂从抬高的手肘倒挂下来、以及手腕弯折超过 65° 的画面占比，设置 `ARM_LIST=1` 会逐帧列出。最后一行 `lag` 是手腕、头、口和上半身落后真人的毫秒数，只含平滑和缓动，不含摄像头与推理；`r` 越接近 1 表示动作越吻合。加 `--frames <目录>` 会把每一帧角色渲染成 PNG，可以用 ffmpeg 和输入视频拼成对照片段直接观看。
 
 ```powershell
 ./scripts/dotnet.ps1 run --no-build -c Release --project tests/MmdLive.Checks -- jitter ./assets/studio/StudioPilot.pmx ./artifacts/video.ndjson --frames ./artifacts/frames

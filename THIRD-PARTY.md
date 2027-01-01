@@ -9,6 +9,7 @@ MMD Live 应用和 Studio Pilot 示例角色采用仓库根目录的 MIT 许可�
 | [OpenCvSharp](https://github.com/shimat/opencvsharp)、[OpenCV](https://github.com/opencv/opencv)、[FFmpeg](https://ffmpeg.org/) | OpenCvSharp4 4.13.0.20261107，Apache-2.0。使用上游 Windows 运行包中分离的 OpenCV 和 FFmpeg 视频插件。 | 图像、摄像头和视频文件 |
 | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows)、[Vortice.Mathematics](https://github.com/amerkoleci/Vortice.Mathematics)、[SharpGenTools](https://github.com/SharpGenTools/SharpGenTools) | MIT。具体绑定及传递版本记录于 `packages.lock.json`。 | Direct3D、DXGI 和着色器编译 |
 | [Pfim](https://github.com/nickbabcock/Pfim) | 0.11.4，MIT。 | DDS 和 TGA 纹理解码 |
+| [BulletSharp.x64](https://github.com/slater1/BulletSharpPInvoke)、[Bullet](https://github.com/bulletphysics/bullet3) | 0.12.0，zlib。包内含 Bullet 原生库 `libbulletc.dll`。 | 头发、裙摆和饰品的刚体物理 |
 | [Microsoft .NET](https://github.com/dotnet/runtime) | .NET 11，自包含包保留官方许可和第三方告知文本。 | Windows 桌面运行时 |
 
 ## 推理权重

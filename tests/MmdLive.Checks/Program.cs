@@ -8,7 +8,7 @@ namespace MmdLive.Checks;
 
 internal static class Check
 {
-    static void Require(bool ok, string message)
+    internal static void Require(bool ok, string message)
     {
         if (!ok)
             throw new InvalidDataException(message);
@@ -172,6 +172,7 @@ internal static class Check
 
     static void Contracts(string source)
     {
+        PhysicsChecks.Run();
         var character = new AvatarRig(source);
         Require(
             character.Model.Bones.Count == 50 && character.Model.Vertices.Length > 10000,
@@ -274,7 +275,7 @@ internal static class Check
         character.Apply(motion, false, 1);
         Require(Weight("ウィンク") == 0 && Weight("あ") == 0, "neutral calibration");
         Console.WriteLine(
-            "PMX import, neutral skin, facial morphs, hand sides, calibration and camera modes passed."
+            "PMX import, neutral skin, facial morphs, hand sides, calibration, camera modes and physics passed."
         );
     }
 

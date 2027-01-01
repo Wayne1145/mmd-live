@@ -107,6 +107,7 @@ internal static class PreviewChecks
             root.Controls.Cast<Control>().SelectMany(c => Children(c).Prepend(c));
         var controls = Children(studio).ToArray();
         var preview = controls.OfType<TrackingPreview>().Single();
+        var glass = controls.OfType<GlassView>().Single();
         var check = controls.OfType<CheckBox>().Single(c => c.Text == "显示骨骼");
         // One button starts and stops the selected source; while input runs it reads "停止".
         var stop = controls.OfType<Button>().Single(c => c.AccessibleName == "开始或停止输入");
@@ -115,13 +116,29 @@ internal static class PreviewChecks
         Exception? error = null;
         int stage = 0;
         long last = 0,
-            firstStamp = 0;
+            firstStamp = 0,
+            settled = -1;
         using var original = new MemoryStream();
-        Bitmap Grab(Control c)
+        // The console is drawn by the graphics card, so the pixels come from there.
+        Bitmap Grab(Rectangle part)
         {
-            var b = new Bitmap(c.Width, c.Height);
-            c.DrawToBitmap(b, c.ClientRectangle);
-            return b;
+            using var all = glass.Pixels();
+            return all.Clone(Rectangle.Intersect(part, new(Point.Empty, all.Size)), PixelFormat.Format32bppArgb);
+        }
+        // The middle of the input picture, which nothing covers.
+        Rectangle Middle() =>
+            Rectangle.Inflate(preview.Picture, -preview.Picture.Width / 6, -preview.Picture.Height / 4);
+        static int Count(Bitmap b, Color c)
+        {
+            int n = 0;
+            for (int y = 0; y < b.Height; y++)
+            for (int x = 0; x < b.Width; x++)
+            {
+                var p = b.GetPixel(x, y);
+                if (Math.Abs(p.R - c.R) + Math.Abs(p.G - c.G) + Math.Abs(p.B - c.B) < 12)
+                    n++;
+            }
+            return n;
         }
         timer.Tick += (_, _) =>
         {
@@ -129,40 +146,40 @@ internal static class PreviewChecks
             {
                 if (clock.Elapsed.TotalSeconds > 45)
                     throw new TimeoutException($"preview stage {stage}");
-                if (clock.ElapsedMilliseconds - last < 350)
+                // The bone view has to have finished opening or closing before pixels are taken.
+                float moved = stage == 2 ? 1 : 0;
+                if (stage is 1 or 2 or 3 && settled < 0 && Math.Abs(preview.Opened - moved) < .01f)
+                {
+                    settled = clock.ElapsedMilliseconds - last;
+                    Console.WriteLine($"stage {stage}: bone view in place after {settled} ms");
+                }
+                if (clock.ElapsedMilliseconds - last < 1200 || stage is 1 or 2 or 3 && settled < 0)
                     return;
                 if (stage == 0 && preview.Sample.Detected.Face.Length == 478)
                 {
                     Require(preview.Visible, "source start must show the preview");
                     Require(stop.Text.Contains("停止"), "a running source must offer to stop");
                     check.Checked = false;
+                    stage++;
+                }
+                else if (stage == 1)
+                {
                     firstStamp = preview.Sample.Stamp;
-                    using var b = Grab(preview);
+                    using var b = Grab(Middle());
                     b.Save(original, ImageFormat.Png);
                     b.Save(Path.Combine(directory, "raw.png"));
                     check.Checked = true;
                     stage++;
                 }
-                else if (stage == 1)
+                else if (stage == 2)
                 {
-                    using var b = Grab(preview);
-                    int turquoise = 0,
-                        orange = 0,
-                        rigOrange = 0;
-                    for (int y = 32; y < b.Height - 32; y++)
-                    for (int x = 0; x < b.Width; x++)
-                    {
-                        var p = b.GetPixel(x, y);
-                        if (p.R == 59 && p.G == 237 && p.B == 215)
-                            turquoise++;
-                        if (p.R == 255 && p.G == 176 && p.B == 66)
-                        {
-                            if (x < b.Width * .62f)
-                                orange++;
-                            else
-                                rigOrange++;
-                        }
-                    }
+                    using var b = Grab(preview.Picture);
+                    using var card = Grab(preview.Card);
+                    Color found = Color.FromArgb(59, 237, 215),
+                        driven = Color.FromArgb(255, 176, 66);
+                    int turquoise = Count(b, found),
+                        orange = Count(b, driven),
+                        rigOrange = Count(card, driven);
                     Require(
                         turquoise > 8 && orange > 8 && rigOrange > 8,
                         $"real landmarks, registered driven bones and model overlay: {turquoise}, {orange}, {rigOrange}"
@@ -175,16 +192,17 @@ internal static class PreviewChecks
                         "bound bone names must be visible"
                     );
                     b.Save(Path.Combine(directory, "bones.png"));
-                    using var whole = Grab(studio);
+                    using var whole = glass.Pixels();
                     whole.Save(Path.Combine(directory, "console.png"));
                     check.Checked = false;
                     stage++;
                 }
-                else if (stage == 2)
+                else if (stage == 3)
                 {
-                    using var b = Grab(preview);
+                    using var b = Grab(Middle());
                     using var stream = new MemoryStream();
                     b.Save(stream, ImageFormat.Png);
+                    b.Save(Path.Combine(directory, "after.png"));
                     bool identical = original.ToArray().SequenceEqual(stream.ToArray());
                     if (video)
                         Require(
@@ -196,7 +214,7 @@ internal static class PreviewChecks
                     stop.PerformClick();
                     stage++;
                 }
-                else if (stage == 3 && preview.Sample.Stamp == 0)
+                else if (stage == 4 && preview.Sample.Stamp == 0)
                 {
                     Require(!check.Checked, "checkbox state");
                     Require(stop.Text.Contains("开始"), "a stopped source must offer to start again");
@@ -205,10 +223,12 @@ internal static class PreviewChecks
                 else
                     return;
                 last = clock.ElapsedMilliseconds;
+                settled = -1;
             }
             catch (Exception e)
             {
-                error = e;
+                error ??= e;
+                timer.Stop();
                 studio.Close();
             }
         };
@@ -223,7 +243,7 @@ internal static class PreviewChecks
         }
         if (error != null)
             throw new InvalidDataException("Studio preview regression", error);
-        Require(stage == 3, "interactive preview did not run to completion");
+        Require(stage == 4, "interactive preview did not run to completion");
         Console.WriteLine("Studio input preview, both overlays, checkbox and stop passed.");
     }
 }

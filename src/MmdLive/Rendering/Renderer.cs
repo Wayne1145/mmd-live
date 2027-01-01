@@ -74,6 +74,7 @@ internal sealed unsafe partial class Renderer : IDisposable
         public Vector4 W;
         public uint Start,
             Count;
+        public float Edge;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -87,17 +88,27 @@ internal sealed unsafe partial class Renderer : IDisposable
         Vector4 FillDir,
         Vector4 FillColor,
         Vector4 RimDir,
-        Vector4 RimColor
+        Vector4 RimColor,
+        Vector4 EdgeUnit
     );
 
     [StructLayout(LayoutKind.Sequential)]
-    record struct Material(Vector4 Diffuse, Vector4 Ambient);
+    record struct Material(
+        Vector4 Diffuse,
+        Vector4 Ambient,
+        Vector4 Specular,
+        Vector4 EdgeColor,
+        Vector4 Style
+    );
 
     sealed record Draw(
         int From,
         int Count,
         Material Surface,
         ID3D11ShaderResourceView Image,
+        ID3D11ShaderResourceView Sphere,
+        ID3D11ShaderResourceView Toon,
+        bool Edge,
         bool Transparent,
         float Distance
     );
@@ -107,8 +118,17 @@ internal sealed unsafe partial class Renderer : IDisposable
     readonly ID3D11Device device;
     readonly ID3D11DeviceContext context;
     readonly IDXGISwapChain1? chain;
-    readonly ID3D11Texture2D target;
-    readonly ID3D11RenderTargetView targetView;
+    readonly FrameTurn? ready;
+    const int Samples = 4;
+    readonly ID3D11Texture2D target,
+        canvas;
+    readonly ID3D11RenderTargetView canvasView;
+    readonly ID3D11VertexShader modelVertex,
+        edgeVertex;
+    readonly ID3D11PixelShader modelPixel,
+        edgePixel;
+    readonly ID3D11RasterizerState bothSides,
+        backSides;
     readonly ID3D11DepthStencilView depthView;
     readonly ID3D11Buffer scene,
         material;
@@ -119,6 +139,7 @@ internal sealed unsafe partial class Renderer : IDisposable
     readonly List<Draw> draws = [];
     readonly int width,
         height;
+    const float EdgePixels = 1.5f; // width of an edge of size 1 on a 1080-line picture
     public AvatarRig? Rig { get; private set; }
     public StudioLights Lights { get; set; } = new();
     public bool FullBody { get; set; }
@@ -156,8 +177,11 @@ internal sealed unsafe partial class Renderer : IDisposable
                 Scaling = Scaling.Stretch,
                 SwapEffect = SwapEffect.FlipDiscard,
                 AlphaMode = AlphaMode.Ignore,
+                Flags = SwapChainFlags.FrameLatencyWaitableObject,
             };
             chain = Own(factory.CreateSwapChainForHwnd(device, window, d));
+            // DXGI queues up to three frames by default, which shows a pose up to 50 ms late.
+            ready = Own(new FrameTurn(chain));
             factory.MakeWindowAssociation(window, WindowAssociationFlags.IgnoreAltEnter);
             target = Own(chain.GetBuffer<ID3D11Texture2D>(0));
         }
@@ -171,15 +195,13 @@ internal sealed unsafe partial class Renderer : IDisposable
                     bindFlags: BindFlags.RenderTarget
                 )
             );
-        targetView = Own(device.CreateRenderTargetView(target));
+        // The model is drawn with four samples per pixel and resolved into the plain target.
+        canvas = Own(
+            device.CreateTexture2D(Multisampled(Format.B8G8R8A8_UNorm, BindFlags.RenderTarget))
+        );
+        canvasView = Own(device.CreateRenderTargetView(canvas));
         var depth = Own(
-            device.CreateTexture2D(
-                Format.D24_UNorm_S8_UInt,
-                (uint)width,
-                (uint)height,
-                mipLevels: 1,
-                bindFlags: BindFlags.DepthStencil
-            )
+            device.CreateTexture2D(Multisampled(Format.D24_UNorm_S8_UInt, BindFlags.DepthStencil))
         );
         depthView = Own(device.CreateDepthStencilView(depth));
         using var stream = Assembly
@@ -187,10 +209,13 @@ internal sealed unsafe partial class Renderer : IDisposable
             .GetManifestResourceStream("MmdLive.Rendering.Model.hlsl")!;
         using var read = new StreamReader(stream);
         var source = read.ReadToEnd();
-        var vs = Vortice.D3DCompiler.Compiler.Compile(source, "VSMain", "Model.hlsl", "vs_5_0");
-        var ps = Vortice.D3DCompiler.Compiler.Compile(source, "PSMain", "Model.hlsl", "ps_5_0");
-        context.VSSetShader(Own(device.CreateVertexShader(vs.Span)));
-        context.PSSetShader(Own(device.CreatePixelShader(ps.Span)));
+        ReadOnlyMemory<byte> Compile(string entry, string profile) =>
+            Vortice.D3DCompiler.Compiler.Compile(source, entry, "Model.hlsl", profile);
+        var vs = Compile("VSMain", "vs_5_0");
+        modelVertex = Own(device.CreateVertexShader(vs.Span));
+        edgeVertex = Own(device.CreateVertexShader(Compile("VSEdge", "vs_5_0").Span));
+        modelPixel = Own(device.CreatePixelShader(Compile("PSMain", "ps_5_0").Span));
+        edgePixel = Own(device.CreatePixelShader(Compile("PSEdge", "ps_5_0").Span));
         InputElementDescription[] layout =
         [
             new("POSITION", 0, Format.R32G32B32_Float, 0, 0),
@@ -199,12 +224,15 @@ internal sealed unsafe partial class Renderer : IDisposable
             new("BLENDINDICES", 0, Format.R32G32B32A32_SInt, 32, 0),
             new("BLENDWEIGHT", 0, Format.R32G32B32A32_Float, 48, 0),
             new("TEXCOORD", 1, Format.R32G32_UInt, 64, 0),
+            new("TEXCOORD", 2, Format.R32_Float, 72, 0),
         ];
         context.IASetInputLayout(Own(device.CreateInputLayout(layout, vs.Span)));
         context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
-        context.RSSetState(Own(device.CreateRasterizerState(RasterizerDescription.CullNone)));
+        bothSides = Own(device.CreateRasterizerState(RasterizerDescription.CullNone));
+        backSides = Own(device.CreateRasterizerState(RasterizerDescription.CullFront));
         context.RSSetViewport(new Viewport(width, height));
-        context.PSSetSampler(0, Own(device.CreateSamplerState(SamplerDescription.LinearWrap)));
+        context.PSSetSampler(0, Own(device.CreateSamplerState(SamplerDescription.AnisotropicWrap)));
+        context.PSSetSampler(1, Own(device.CreateSamplerState(SamplerDescription.LinearClamp)));
         var blend = BlendDescription.AlphaBlend;
         blend.RenderTarget[0].SourceBlend = Blend.SourceAlpha;
         blend.RenderTarget[0].DestinationBlend = Blend.InverseSourceAlpha;
@@ -216,9 +244,13 @@ internal sealed unsafe partial class Renderer : IDisposable
         scene = Own(device.CreateBuffer((uint)sizeof(Scene), BindFlags.ConstantBuffer));
         material = Own(device.CreateBuffer((uint)sizeof(Material), BindFlags.ConstantBuffer));
         context.VSSetConstantBuffer(0, scene);
+        context.VSSetConstantBuffer(1, material);
         context.PSSetConstantBuffer(0, scene);
         context.PSSetConstantBuffer(1, material);
     }
+
+    Texture2DDescription Multisampled(Format format, BindFlags use) =>
+        new(format, (uint)width, (uint)height, 1, 1, use) { SampleDescription = new(Samples, 0) };
 
     T Own<T>(T value)
         where T : IDisposable
@@ -279,6 +311,7 @@ internal sealed unsafe partial class Renderer : IDisposable
                 W = v.Weights,
                 Start = (uint)all.Count,
                 Count = (uint)(changes[i]?.Count ?? 0),
+                Edge = v.EdgeScale,
             };
             if (changes[i] is { } delta)
                 all.AddRange(delta);
@@ -298,61 +331,65 @@ internal sealed unsafe partial class Renderer : IDisposable
         weightBuffer = Structured(rig.EffectiveWeights, 2);
         using var white = new Mat(1, 1, MatType.CV_8UC4, Scalar.All(255));
         var fallback = Texture(white);
-        var images = new Dictionary<int, (ID3D11ShaderResourceView, bool)>();
+        using var ramp = ToonRamp();
+        var sharedToon = Texture(ramp);
+        var images = new Dictionary<int, (ID3D11ShaderResourceView View, bool Alpha)?>();
+        (ID3D11ShaderResourceView View, bool Alpha)? Load(int id)
+        {
+            if ((uint)id >= (uint)model.Textures.Count)
+                return null;
+            if (images.TryGetValue(id, out var loaded))
+                return loaded;
+            string file = Path.GetFullPath(
+                Path.Combine(
+                    rig.Directory,
+                    model
+                        .Textures[id]
+                        .TexturePath.Replace('\\', Path.DirectorySeparatorChar)
+                )
+            );
+            if (
+                file.StartsWith(
+                    Path.TrimEndingDirectorySeparator(rig.Directory)
+                        + Path.DirectorySeparatorChar,
+                    StringComparison.OrdinalIgnoreCase
+                ) && File.Exists(file)
+            )
+            {
+                using var source = TextureReader.Decode(file);
+                if (!source.Empty())
+                {
+                    using var bgra = new Mat();
+                    if (source.Channels() == 4)
+                        source.CopyTo(bgra);
+                    else
+                        Cv2.CvtColor(
+                            source,
+                            bgra,
+                            source.Channels() == 1
+                                ? ColorConversionCodes.GRAY2BGRA
+                                : ColorConversionCodes.BGR2BGRA
+                        );
+                    bool alpha = false;
+                    if (source.Channels() == 4)
+                    {
+                        using var a = new Mat();
+                        Cv2.ExtractChannel(bgra, a, 3);
+                        Cv2.MinMaxLoc(a, out double min, out _);
+                        alpha = min < 250;
+                    }
+                    loaded = (Texture(bgra), alpha);
+                }
+            }
+            images[id] = loaded;
+            return loaded;
+        }
         foreach (var mat in model.Materials)
         {
-            var image = (View: fallback, Alpha: false);
-            int id = mat.TextureIndex;
-            if ((uint)id < (uint)model.Textures.Count)
-            {
-                if (!images.TryGetValue(id, out var cached))
-                {
-                    cached = (fallback, false);
-                    string file = Path.GetFullPath(
-                        Path.Combine(
-                            rig.Directory,
-                            model
-                                .Textures[id]
-                                .TexturePath.Replace('\\', Path.DirectorySeparatorChar)
-                        )
-                    );
-                    if (
-                        file.StartsWith(
-                            Path.TrimEndingDirectorySeparator(rig.Directory)
-                                + Path.DirectorySeparatorChar,
-                            StringComparison.OrdinalIgnoreCase
-                        ) && File.Exists(file)
-                    )
-                    {
-                        using var source = TextureReader.Decode(file);
-                        if (!source.Empty())
-                        {
-                            using var bgra = new Mat();
-                            if (source.Channels() == 4)
-                                source.CopyTo(bgra);
-                            else
-                                Cv2.CvtColor(
-                                    source,
-                                    bgra,
-                                    source.Channels() == 1
-                                        ? ColorConversionCodes.GRAY2BGRA
-                                        : ColorConversionCodes.BGR2BGRA
-                                );
-                            bool alpha = false;
-                            if (source.Channels() == 4)
-                            {
-                                using var a = new Mat();
-                                Cv2.ExtractChannel(bgra, a, 3);
-                                Cv2.MinMaxLoc(a, out double min, out _);
-                                alpha = min < 250;
-                            }
-                            cached = (Texture(bgra), alpha);
-                        }
-                    }
-                    images[id] = cached;
-                }
-                image = cached;
-            }
+            var image = Load(mat.TextureIndex) ?? (View: fallback, Alpha: false);
+            // Mode 3 reads a second set of texture coordinates, which the vertex buffer does not carry.
+            var sphere = mat.SphereTextureType is 1 or 2 ? Load(mat.SphereTextureIndex) : null;
+            var toon = mat.UseToon ? sharedToon : Load(mat.ToonIndex)?.View;
             float distance = 0;
             for (
                 int i = mat.TriangeIndexStartNum;
@@ -365,8 +402,22 @@ internal sealed unsafe partial class Renderer : IDisposable
                 new(
                     mat.TriangeIndexStartNum,
                     mat.TriangeIndexNum,
-                    new(mat.DiffuseColor, new(mat.AmbientColor, 0)),
+                    new(
+                        mat.DiffuseColor,
+                        new(mat.AmbientColor, 0),
+                        mat.SpecularColor,
+                        mat.EdgeColor,
+                        new(
+                            sphere != null ? mat.SphereTextureType : 0,
+                            toon != null ? 1 : 0,
+                            mat.EdgeScale,
+                            0
+                        )
+                    ),
                     image.View,
+                    sphere?.View ?? fallback,
+                    toon ?? fallback,
+                    mat.DrawFlags.HasFlag(PMX_DrawFlag.DrawEdge) && mat.EdgeScale > 0,
                     image.Alpha || mat.DiffuseColor.W < .995f,
                     distance
                 )
@@ -381,6 +432,23 @@ internal sealed unsafe partial class Renderer : IDisposable
         Rig = rig;
     }
 
+    // Stands in for MMD's ten shared toon files, which are not ours to ship: lit, a soft step, then shade.
+    static Mat ToonRamp()
+    {
+        var ramp = new Mat(64, 1, MatType.CV_8UC4);
+        for (int y = 0; y < 64; y++)
+        {
+            float t = Math.Clamp((y - 28) / 10f, 0, 1);
+            t = t * t * (3 - 2 * t);
+            ramp.Set(
+                y,
+                0,
+                new Vec4b((byte)(255 - 88 * t), (byte)(255 - 104 * t), (byte)(255 - 78 * t), 255)
+            );
+        }
+        return ramp;
+    }
+
     ID3D11ShaderResourceView Texture(Mat bgra)
     {
         var tex = Part(
@@ -388,18 +456,21 @@ internal sealed unsafe partial class Renderer : IDisposable
                 Format.B8G8R8A8_UNorm,
                 (uint)bgra.Width,
                 (uint)bgra.Height,
-                mipLevels: 1,
-                bindFlags: BindFlags.ShaderResource
+                mipLevels: 0,
+                bindFlags: BindFlags.ShaderResource | BindFlags.RenderTarget,
+                miscFlags: ResourceOptionFlags.GenerateMips
             )
         );
         context.UpdateSubresource(tex, 0, null, bgra.Data, (uint)bgra.Step(), 0);
-        return Part(device.CreateShaderResourceView(tex));
+        var view = Part(device.CreateShaderResourceView(tex));
+        context.GenerateMips(view);
+        return view;
     }
 
-    public void Render(bool present = true, Bitmap? preview = null)
+    public void Render(bool present = true)
     {
-        context.OMSetRenderTargets(targetView, depthView);
-        context.ClearRenderTargetView(targetView, new Color4(0, 0, 0, 0));
+        context.OMSetRenderTargets(canvasView, depthView);
+        context.ClearRenderTargetView(canvasView, new Color4(0, 0, 0, 0));
         context.ClearDepthStencilView(depthView, DepthStencilClearFlags.Depth, 1, 0);
         if (Rig is { } rig)
         {
@@ -421,7 +492,8 @@ internal sealed unsafe partial class Renderer : IDisposable
                 Lights.Fill.Direction,
                 Lights.Fill.Color,
                 Lights.Rim.Direction,
-                Lights.Rim.Color
+                Lights.Rim.Color,
+                new(EdgePixels * 2 / 1080f * height / width, EdgePixels * 2 / 1080f, 0, 0)
             );
             context.UpdateSubresource(frame, scene);
             context.UpdateSubresource(rig.Skin, boneBuffer!);
@@ -437,21 +509,42 @@ internal sealed unsafe partial class Renderer : IDisposable
                 );
                 context.UpdateSubresource(pass, material);
                 context.PSSetShaderResource(0, d.Image);
+                context.PSSetShaderResource(1, d.Sphere);
+                context.PSSetShaderResource(2, d.Toon);
                 context.DrawIndexed((uint)d.Count, (uint)d.From, 0);
             }
+            void Use(ID3D11VertexShader vertex, ID3D11PixelShader pixel, ID3D11RasterizerState sides)
+            {
+                context.VSSetShader(vertex);
+                context.PSSetShader(pixel);
+                context.RSSetState(sides);
+            }
             context.OMSetDepthStencilState(opaqueDepth);
+            Use(modelVertex, modelPixel, bothSides);
             foreach (var d in draws)
                 DrawMaterial(d, false);
+            Use(edgeVertex, edgePixel, backSides);
+            foreach (var d in draws)
+                if (d.Edge)
+                    DrawMaterial(d, false);
+            Use(modelVertex, modelPixel, bothSides);
             context.OMSetDepthStencilState(blendDepth);
             foreach (var d in draws)
                 if (d.Transparent)
                     DrawMaterial(d, true);
         }
-        if (preview != null)
-            ReadThumbnail(preview);
+        context.ResolveSubresource(target, 0, canvas, 0, Format.B8G8R8A8_UNorm);
         if (present && chain != null)
-            chain.Present(1, PresentFlags.None).CheckError();
+            // Not tied to the screen: the avatar is drawn faster than most screens refresh, and OBS
+            // takes its frames from here. The desktop compositor shows the newest one without tearing.
+        {
+            chain.Present(0, PresentFlags.None).CheckError();
+            ready!.Used();
+        }
     }
+
+    // Waits until the window can take a frame. Not to be done while others want the device.
+    public void WaitForTurn() => ready?.Wait(100);
 
     public void SavePng(string path)
     {
@@ -482,6 +575,7 @@ internal sealed unsafe partial class Renderer : IDisposable
 
     void DisposeModel()
     {
+        Rig?.Dispose();
         Rig = null;
         draws.Clear();
         for (int i = modelResources.Count - 1; i >= 0; i--)

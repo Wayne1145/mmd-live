@@ -92,7 +92,7 @@ internal sealed class PmdReader(BinaryReader reader)
             var spec = new Vector4(Vector(), exponent);
             var ambient = Vector();
             int toon = reader.ReadByte();
-            reader.ReadByte();
+            bool edge = reader.ReadByte() != 0;
             int indices = reader.ReadInt32();
             if (indices < 0 || indices > result.TriangleIndexs.Length - offset)
                 throw new InvalidDataException("无效 PMD 材质范围");
@@ -121,7 +121,11 @@ internal sealed class PmdReader(BinaryReader reader)
                     DiffuseColor = diffuse,
                     SpecularColor = spec,
                     AmbientColor = ambient,
-                    ToonIndex = toon,
+                    DrawFlags = edge ? PMX_DrawFlag.DrawEdge : 0,
+                    EdgeColor = new(0, 0, 0, 1),
+                    EdgeScale = 1,
+                    UseToon = toon < 10,
+                    ToonIndex = toon < 10 ? toon : -1,
                     TextureIndex = textureIndex,
                     SphereTextureIndex = -1,
                     TriangeIndexStartNum = offset,
@@ -198,7 +202,87 @@ internal sealed class PmdReader(BinaryReader reader)
                 }
             );
         }
+        // Physics is an extension at the end that the oldest files do not have.
+        if (More)
+            ReadPhysics(result, morphCount);
         result.Ready = true;
         return result;
+    }
+
+    bool More => reader.BaseStream.Position < reader.BaseStream.Length;
+
+    void Skip(int bytes)
+    {
+        if (reader.ReadBytes(bytes).Length != bytes)
+            throw new EndOfStreamException();
+    }
+
+    void ReadPhysics(PMXFormat result, int morphCount)
+    {
+        Skip(reader.ReadByte() * 2);
+        int frames = reader.ReadByte();
+        Skip(frames * 50);
+        Skip(checked(Count() * 3));
+        if (!More)
+            return;
+        if (reader.ReadByte() != 0)
+            Skip(276 + 20 * (result.Bones.Count + Math.Max(0, morphCount - 1)) + 50 * frames);
+        if (!More)
+            return;
+        Skip(10 * 100);
+        if (!More)
+            return;
+        // The loader mirrors X, so rotations around Y and Z change sign.
+        Vector3 Angles()
+        {
+            var v = Vector();
+            return new(v.X, -v.Y, -v.Z);
+        }
+        int bodies = Count();
+        for (int i = 0; i < bodies; i++)
+        {
+            var body = new PMX_RigidBody
+            {
+                Name = Text(20),
+                NameEN = "",
+                AssociatedBoneIndex = Index(),
+                CollisionGroup = reader.ReadByte(),
+                CollisionMask = reader.ReadUInt16(),
+                Shape = (PMX_RigidBodyShape)reader.ReadByte(),
+                Dimensions = Vector(),
+                Position = Point(),
+                Rotation = Angles(),
+                Mass = reader.ReadSingle(),
+                TranslateDamp = reader.ReadSingle(),
+                RotateDamp = reader.ReadSingle(),
+                Restitution = reader.ReadSingle(),
+                Friction = reader.ReadSingle(),
+                Type = (PMX_RigidBodyType)reader.ReadByte(),
+            };
+            // PMD stores the position relative to the bone, or to the first bone if there is none.
+            int anchor = Math.Max(0, body.AssociatedBoneIndex);
+            if (anchor < result.Bones.Count)
+                body.Position += result.Bones[anchor].Position;
+            result.RigidBodies.Add(body);
+        }
+        int joints = Count();
+        for (int i = 0; i < joints; i++)
+            result.Joints.Add(
+                new()
+                {
+                    Name = Text(20),
+                    NameEN = "",
+                    AssociatedRigidBodyIndex1 = reader.ReadInt32(),
+                    AssociatedRigidBodyIndex2 = reader.ReadInt32(),
+                    Position = Point(),
+                    Rotation = Angles(),
+                    LinearMinimum = Vector(),
+                    LinearMaximum = Vector(),
+                    AngularMinimum = Vector(),
+                    AngularMaximum = Vector(),
+                    LinearSpring = Vector(),
+                    RotationSpring = Vector(),
+                }
+            );
     }
 }

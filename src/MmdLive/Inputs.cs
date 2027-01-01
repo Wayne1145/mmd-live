@@ -8,6 +8,8 @@ namespace MmdLive;
 
 internal sealed record StampedFrame(Mat Image, long Stamp);
 
+internal sealed record PreviewArea(System.Drawing.Size Size);
+
 internal enum SourceKind
 {
     Image,
@@ -15,6 +17,7 @@ internal enum SourceKind
     Camera,
 }
 
+// Path holds the file, or the device name for a camera.
 internal sealed record Source(SourceKind Kind, string Path, int CameraIndex = 0);
 
 internal sealed class MotionInput : IDisposable
@@ -26,20 +29,21 @@ internal sealed class MotionInput : IDisposable
     CancellationTokenSource? stop;
     Task work = Task.CompletedTask;
     readonly PreviewMailbox frames = new();
-    public volatile bool PreviewVisible;
-    public Motion Latest
-    {
-        get
-        {
-            var sample = frames.Latest;
-            return sample.Expired(Stopwatch.GetTimestamp()) ? Motion.Empty : sample.Detected;
-        }
-    }
+    // Where the preview draws the input, or null while it is hidden and no image is needed.
+    public volatile PreviewArea? PreviewArea;
+    public Motion Latest => Sample.Detected;
+
+    public InputSample Sample => Current(frames.Latest);
+
+    InputSample Current(InputSample sample) =>
+        stop?.IsCancellationRequested != true && !sample.Expired(Stopwatch.GetTimestamp())
+            ? sample
+            : InputSample.Empty;
 
     public InputSample Read(out Bitmap? preview)
     {
-        var sample = frames.Read(out preview);
-        if (stop?.IsCancellationRequested != true && !sample.Expired(Stopwatch.GetTimestamp()))
+        var sample = Current(frames.Read(out preview));
+        if (sample.Stamp != 0)
             return sample;
         preview?.Dispose();
         preview = null;
@@ -47,7 +51,15 @@ internal sealed class MotionInput : IDisposable
     }
 
     string status = "等待输入";
+    long captured;
+    string? failure;
+
+    // Why the last source ended by itself, or null while it runs or after a normal stop.
+    public string? Failure => Volatile.Read(ref failure);
     public string Status => Volatile.Read(ref status);
+
+    // Frames read from the camera or video so far. A still image does not count.
+    public long Captured => Volatile.Read(ref captured);
 
     public MotionInput(int adapter) => this.adapter = adapter;
 
@@ -56,6 +68,7 @@ internal sealed class MotionInput : IDisposable
         await Stop();
         var cancellation = new CancellationTokenSource();
         stop = cancellation;
+        failure = null;
         status = "正在准备 GPU 追踪…";
         work = Task.Run(() => Run(source, cancellation.Token));
     }
@@ -76,7 +89,10 @@ internal sealed class MotionInput : IDisposable
                 long stamp = Stopwatch.GetTimestamp();
                 var detected = tracker.Track(image);
                 token.ThrowIfCancellationRequested();
-                frames.Publish(new(detected, stamp, Still: true), PreviewMailbox.Downsample(image));
+                frames.Publish(
+                    new(detected, stamp, Still: true),
+                    PreviewMailbox.FitTo(image, PreviewArea?.Size ?? new(image.Width, image.Height))
+                );
                 status = $"图片   {image.Width} × {image.Height}";
                 return;
             }
@@ -100,12 +116,23 @@ internal sealed class MotionInput : IDisposable
                 {
                     using (frame.Image)
                     {
-                        var detected = tracker.Track(frame.Image);
+                        // Scale the preview beside the tracker so the pose does not wait for it.
+                        Task<Bitmap>? image = PreviewArea is { } area
+                            ? Task.Run(() => PreviewMailbox.FitTo(frame.Image, area.Size))
+                            : null;
+                        Motion detected;
+                        try
+                        {
+                            detected = tracker.Track(frame.Image);
+                        }
+                        finally
+                        {
+                            // The task reads frame.Image, which is disposed below.
+                            if (image != null)
+                                await image;
+                        }
+                        frames.Publish(new(detected, frame.Stamp), image?.Result);
                         token.ThrowIfCancellationRequested();
-                        frames.Publish(
-                            new(detected, frame.Stamp),
-                            PreviewVisible ? PreviewMailbox.Downsample(frame.Image) : null
-                        );
                     }
                 }
             }
@@ -120,16 +147,16 @@ internal sealed class MotionInput : IDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            status = ex.GetBaseException().Message;
             frames.Publish(InputSample.Empty, null);
+            Volatile.Write(ref failure, ex.GetBaseException().Message);
         }
     }
 
     void Produce(Source source, ChannelWriter<StampedFrame> writer, CancellationToken token)
     {
+        var cap = new VideoCapture();
         try
         {
-            using var cap = new VideoCapture();
             bool camera = source.Kind == SourceKind.Camera;
             if (camera)
                 CameraDevices.Open(cap, source.CameraIndex);
@@ -145,7 +172,15 @@ internal sealed class MotionInput : IDisposable
                 {
                     frame.Dispose();
                     if (camera)
-                        throw new IOException("摄像头连接中断，可重新选择输入设备");
+                    {
+                        if (frameNo == 0)
+                            throw new IOException("摄像头没有送出画面，可能正被其他程序占用。");
+                        cap.Dispose();
+                        cap = new VideoCapture();
+                        if (!Reconnect(cap, source, token))
+                            return;
+                        continue;
+                    }
                     if (frameNo == 0)
                         throw new IOException("视频缺少可读取的帧");
                     cap.PosFrames = 0;
@@ -153,8 +188,8 @@ internal sealed class MotionInput : IDisposable
                     clock.Restart();
                     continue;
                 }
-                status =
-                    $"{(camera ? "摄像头" : "视频")}   {frame.Width} × {frame.Height}   {fps:0.#} fps";
+                status = $"{(camera ? "摄像头" : "视频")}   {frame.Width} × {frame.Height}";
+                Interlocked.Increment(ref captured);
                 if (!writer.TryWrite(new StampedFrame(frame, Stopwatch.GetTimestamp())))
                     frame.Dispose();
                 frameNo++;
@@ -168,8 +203,30 @@ internal sealed class MotionInput : IDisposable
         }
         finally
         {
+            cap.Dispose();
             writer.TryComplete();
         }
+    }
+
+    // A loose cable must not end a stream. Waits for the same device, which may return at
+    // another index, until it opens or the performer stops the input.
+    bool Reconnect(VideoCapture cap, Source source, CancellationToken token)
+    {
+        status = "摄像头断开，正在重新连接…";
+        while (!token.WaitHandle.WaitOne(1000))
+        {
+            try
+            {
+                int index = Array.IndexOf(CameraDevices.Names(), source.Path);
+                if (index < 0)
+                    continue;
+                CameraDevices.Open(cap, index);
+                return true;
+            }
+            // Not ready yet, or taken by another program meanwhile. Try again.
+            catch (Exception) { }
+        }
+        return false;
     }
 
     public async Task Stop()
@@ -181,6 +238,7 @@ internal sealed class MotionInput : IDisposable
             stop.Dispose();
             stop = null;
         }
+        failure = null;
         frames.Publish(InputSample.Empty, null);
         status = "等待输入";
     }
