@@ -5,6 +5,10 @@ namespace MmdLive.Rig;
 
 internal sealed partial class AvatarRig
 {
+    // How far in front of the shoulder a raised hand usually is, in shoulder widths. Measured on
+    // seated webcam recordings, where the middle half lies between .65 and 1.
+    const float UsualReach = .85f;
+
     readonly record struct ArmChain(int Shoulder, int Elbow, int Wrist);
 
     ArmChain[] arms = [];
@@ -294,17 +298,18 @@ internal sealed partial class AvatarRig
             float maxReach = upper + lower - .0001f;
             if (targetXY.Length() > maxReach)
                 targetXY = Vector2.Normalize(targetXY) * maxReach;
+            float usualDepth = -UsualReach * Vector3.Distance(left, right);
             float zLimit = MathF.Sqrt(Math.Max(0, maxReach * maxReach - targetXY.LengthSquared()));
             float depth =
                 matched && worldSpan > .08f
                     ? (m.WorldBody[wrist].Z - m.WorldBody[shoulder].Z)
                         * Vector3.Distance(left, right)
                         / worldSpan
-                    // Without a measured depth keep the arm's current depth. Resetting to a
-                    // default threw the arm forward or back whenever hand and pose disagreed.
+                    // Without a measured depth drift from the arm's current depth to the usual one.
+                    // Resetting at once threw the arm forward or back whenever hand and pose disagreed.
                     : previous is { } held
-                        ? held.Upper.Z + held.Lower.Z
-                        : -.22f * maxReach;
+                        ? float.Lerp(held.Upper.Z + held.Lower.Z, usualDepth, 1 - MathF.Exp(-3 * stepSeconds))
+                        : usualDepth;
             Vector3? elbowHint = null;
             if (reliableElbow)
             {
@@ -346,8 +351,17 @@ internal sealed partial class AvatarRig
             target = axis * distance;
             float along = (upper * upper - lower * lower + distance * distance) / (2 * distance);
             // A missing elbow can still articulate the mesh toward an observed wrist. Only measured parts are drawn.
-            var outside = new Vector3(side == 0 ? -1 : 1, -.45f, .32f);
-            var pole = elbowHint ?? previous?.Upper ?? outside;
+            // It hangs below the hand, a little out from the body. The forearm comes from the heel
+            // of the hand, so raised fingers pull it further down. Keeping the last elbow instead
+            // left it up at the shoulder with the forearm dangling.
+            var outside = new Vector3(side == 0 ? -.5f : .5f, -1, .25f);
+            if (hand != null)
+            {
+                var fingers = ToModel(hand.Points[HandLandmark.MiddleBase] - hand.Points[HandLandmark.Wrist]);
+                if (fingers.LengthSquared() > 1e-8f)
+                    outside -= .6f * Vector3.Normalize(fingers);
+            }
+            var pole = elbowHint ?? outside;
             pole -= axis * Vector3.Dot(axis, pole);
             if (pole.LengthSquared() < .0001f)
             {
@@ -368,7 +382,7 @@ internal sealed partial class AvatarRig
                         Vector3.Dot(axis, Vector3.Cross(before, pole)),
                         Vector3.Dot(before, pole)
                     );
-                    float limit = 12f * stepSeconds;
+                    float limit = (elbowHint == null ? 5f : 12f) * stepSeconds;
                     pole = Vector3.Transform(
                         before,
                         Quaternion.CreateFromAxisAngle(axis, Math.Clamp(angle, -limit, limit))

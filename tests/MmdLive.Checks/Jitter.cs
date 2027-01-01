@@ -60,6 +60,9 @@ internal static class Jitter
             sample = 0,
             handToggles = 0;
         bool[] hadHand = new bool[2];
+        int armed = 0,
+            hanging = 0,
+            bent = 0;
         int jaw = rig.Model.Morphs.FindIndex(m => m.Name == "あ");
         Follow[] follow = [new("左手首"), new("右手首"), new("頭の傾き"), new("頭の向き"), new("口"), new("上半身の傾き")];
         foreach (var line in File.ReadLines(observations))
@@ -165,6 +168,20 @@ internal static class Jitter
                     foreach (var hand in motion.Hands)
                     {
                         int wrist = joints[hand.Left ? 4 : 7];
+                        Vector3 At(int i) => Vector3.Transform(rig.Model.Bones[i].Position, rig.Skin[i]);
+                        var (top, elbow, end) = (At(joints[hand.Left ? 2 : 5]), At(joints[hand.Left ? 3 : 6]), At(wrist));
+                        var middle = At(rig.Model.Bones.FindIndex(b => b.Name.Normalize(System.Text.NormalizationForm.FormKC) == (hand.Left ? "左" : "右") + "中指1"));
+                        float reach = Vector3.Distance(top, elbow);
+                        // The forearm dangles from an elbow lifted to the shoulder.
+                        bool dangles = elbow.Y > top.Y - reach * .35f && end.Y < elbow.Y - reach * .3f;
+                        float bend = 57.3f * MathF.Acos(
+                            Math.Clamp(Vector3.Dot(Vector3.Normalize(end - elbow), Vector3.Normalize(middle - end)), -1, 1)
+                        );
+                        armed++;
+                        hanging += dangles ? 1 : 0;
+                        bent += bend > 65 ? 1 : 0;
+                        if (Environment.GetEnvironmentVariable("ARM_LIST") == "1")
+                            Console.WriteLine($"arm {sample} {(hand.Left ? "L" : "R")} elbow {(elbow - top) / reach:0.00} wrist {(end - top) / reach:0.00} bend {bend:0} {(dangles ? "DANGLES" : "")}");
                         if (snapshot.Alignment is { } a)
                         {
                             var p = Vector3.Transform(rig.Model.Bones[wrist].Position, rig.Skin[wrist]);
@@ -198,6 +215,10 @@ internal static class Jitter
                 $"wrist error vs observed hand: median {wristError[wristError.Count / 2]:0.00}% p90 {wristError[(int)(wristError.Count * .9)]:0.00}% of frame width"
             );
         }
+        if (armed > 0)
+            Console.WriteLine(
+                $"arms with a hand: forearm dangling from a raised elbow {100.0 * hanging / armed:0.0}%, wrist bent over 65° {100.0 * bent / armed:0.0}%"
+            );
         Console.WriteLine("lag " + string.Join("  ", follow.Select(f => f.Report())));
     }
 
