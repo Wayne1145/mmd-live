@@ -593,6 +593,15 @@ internal sealed class StudioForm : Form
         Theme.TitleBar(this);
     }
 
+    // After an error the form goes without closing first. The avatar's thread must stop before the
+    // picture it draws on, or its own failure ends the program before the error is shown.
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            avatar.Dispose();
+        base.Dispose(disposing);
+    }
+
     protected override void WndProc(ref Message m)
     {
         base.WndProc(ref m);

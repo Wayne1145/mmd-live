@@ -374,6 +374,8 @@ internal sealed class GlassView : Control
             Dirty = true;
             return;
         }
+        // Before drawing, so that a change that arrives meanwhile asks for another frame.
+        Dirty = false;
         lock (gate)
             surface.Resize(Size);
         scene.Sheets.Clear();
@@ -392,7 +394,6 @@ internal sealed class GlassView : Control
         }
         lock (gate)
             surface.Render(scene);
-        Dirty = false;
     }
 
     void Update(Sheet sheet)
@@ -409,10 +410,13 @@ internal sealed class GlassView : Control
         }
         else if (surface!.Holds(sheet.Id) != size)
             sheet.Change(new(Point.Empty, size));
-        foreach (var area in sheet.Dirty)
+        // Waiting for the gate lets Windows deliver messages, such as a new window size, that add
+        // to the list. Those are left for the next frame.
+        Rectangle[] areas = [.. sheet.Dirty];
+        sheet.Dirty.Clear();
+        foreach (var area in areas)
             if (Rectangle.Intersect(area, new(Point.Empty, size)) is { Width: > 0, Height: > 0 } part)
                 Repaint(sheet, size, part);
-        sheet.Dirty.Clear();
     }
 
     void Repaint(Sheet sheet, Size size, Rectangle part)
