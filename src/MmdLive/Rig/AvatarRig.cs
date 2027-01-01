@@ -9,7 +9,7 @@ namespace MmdLive.Rig;
 // file: body aims (here), face (FaceSolve), hands (HandSolve), arms (UpperBody) and legs
 // (LegSolve). Stages write targets into the per-frame buffers below; SolveHierarchy then
 // eases each bone towards its target in parent-first order.
-internal sealed partial class AvatarRig
+internal sealed partial class AvatarRig : IDisposable
 {
     // Measured bones may turn at most this fast. Wrists may turn faster to follow palm roll.
     const float MaxTurnDegreesPerSecond = 540;
@@ -73,6 +73,7 @@ internal sealed partial class AvatarRig
         order = Hierarchy(Model.Bones);
         ResolveMap();
         PrepareArms();
+        PreparePhysics();
         Apply(Motion.Empty, true, 1);
     }
 
@@ -321,11 +322,13 @@ internal sealed partial class AvatarRig
                         bone.Position - Model.Bones[parent].Position + translation[i],
                         parentRotation
                     );
-        Skin[i] =
-            Matrix4x4.CreateTranslation(-bone.Position)
-            * Matrix4x4.CreateFromQuaternion(global[i])
-            * Matrix4x4.CreateTranslation(positions[i]);
+        Skin[i] = SkinOf(i);
     }
+
+    Matrix4x4 SkinOf(int i) =>
+        Matrix4x4.CreateTranslation(-Model.Bones[i].Position)
+        * Matrix4x4.CreateFromQuaternion(global[i])
+        * Matrix4x4.CreateTranslation(positions[i]);
 
     // Shoulder parents first so PlaceArms sees the posed torso, then everything else.
     void SolveHierarchy(

@@ -77,6 +77,7 @@ internal static class Jitter
             foreach (long now in new[] { stamp, stamp + render })
             {
                 var trace = rig.ApplySample(input, full, now);
+                rig.StepPhysics(now);
                 var current = joints.Select(Rotation).ToArray();
                 if (previous != null)
                 {

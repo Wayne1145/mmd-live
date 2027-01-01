@@ -1035,7 +1035,9 @@ internal sealed class StudioForm : Form
             && showBones.Checked
             && sample.Stamp != 0
             && ReferenceEquals(preview.Sample, sample);
-        var driven = renderer.Rig?.ApplySample(sample, renderer.FullBody, Stopwatch.GetTimestamp());
+        long frameTime = Stopwatch.GetTimestamp();
+        var driven = renderer.Rig?.ApplySample(sample, renderer.FullBody, frameTime);
+        renderer.Rig?.StepPhysics(frameTime);
         var trace =
             compare && (bitmap != null || previewDirty || now - lastPreview >= 200) ? driven : null;
         renderer.Render(
