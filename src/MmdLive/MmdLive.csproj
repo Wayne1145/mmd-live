@@ -35,6 +35,7 @@
     />
     <InternalsVisibleTo Include="MmdLive.Checks" />
     <EmbeddedResource Include="Rendering/Model.hlsl" />
+    <EmbeddedResource Include="Rendering/Glass.hlsl" />
   </ItemGroup>
   <Target Name="ExcludeNativeDeveloperFiles" AfterTargets="ComputeFilesToPublish">
     <ItemGroup>

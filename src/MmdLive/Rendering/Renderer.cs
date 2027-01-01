@@ -118,6 +118,7 @@ internal sealed unsafe partial class Renderer : IDisposable
     readonly ID3D11Device device;
     readonly ID3D11DeviceContext context;
     readonly IDXGISwapChain1? chain;
+    readonly FrameTurn? ready;
     const int Samples = 4;
     readonly ID3D11Texture2D target,
         canvas;
@@ -176,11 +177,11 @@ internal sealed unsafe partial class Renderer : IDisposable
                 Scaling = Scaling.Stretch,
                 SwapEffect = SwapEffect.FlipDiscard,
                 AlphaMode = AlphaMode.Ignore,
+                Flags = SwapChainFlags.FrameLatencyWaitableObject,
             };
             chain = Own(factory.CreateSwapChainForHwnd(device, window, d));
             // DXGI queues up to three frames by default, which shows a pose up to 50 ms late.
-            using (var dxgi = device.QueryInterface<IDXGIDevice1>())
-                dxgi.SetMaximumFrameLatency(1);
+            ready = Own(new FrameTurn(chain));
             factory.MakeWindowAssociation(window, WindowAssociationFlags.IgnoreAltEnter);
             target = Own(chain.GetBuffer<ID3D11Texture2D>(0));
         }
@@ -466,7 +467,7 @@ internal sealed unsafe partial class Renderer : IDisposable
         return view;
     }
 
-    public void Render(bool present = true, Bitmap? preview = null)
+    public void Render(bool present = true)
     {
         context.OMSetRenderTargets(canvasView, depthView);
         context.ClearRenderTargetView(canvasView, new Color4(0, 0, 0, 0));
@@ -533,11 +534,17 @@ internal sealed unsafe partial class Renderer : IDisposable
                     DrawMaterial(d, true);
         }
         context.ResolveSubresource(target, 0, canvas, 0, Format.B8G8R8A8_UNorm);
-        if (preview != null)
-            ReadThumbnail(preview);
         if (present && chain != null)
-            chain.Present(1, PresentFlags.None).CheckError();
+            // Not tied to the screen: the avatar is drawn faster than most screens refresh, and OBS
+            // takes its frames from here. The desktop compositor shows the newest one without tearing.
+        {
+            chain.Present(0, PresentFlags.None).CheckError();
+            ready!.Used();
+        }
     }
+
+    // Waits until the window can take a frame. Not to be done while others want the device.
+    public void WaitForTurn() => ready?.Wait(100);
 
     public void SavePng(string path)
     {

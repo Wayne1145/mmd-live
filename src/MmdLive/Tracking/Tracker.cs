@@ -137,7 +137,20 @@ internal sealed class Tracker : IDisposable
         var whole = Crop.Whole(image);
         bool refresh = frames++ % PersonRescanInterval == 0;
         var (body, visible, world) = GetBody(image, whole, refresh);
-        var (face, blend) = GetFace(image, whole, body, visible);
+        // Face and hands use separate models and only read the body, so they run side by side.
+        // Without a body the face has to come first, because it can locate one.
+        var early = body.Length > 0 ? Task.Run(() => GetHands(image, whole, body, visible)) : null;
+        Vector3[] face;
+        float[] blend;
+        try
+        {
+            (face, blend) = GetFace(image, whole, body, visible);
+        }
+        finally
+        {
+            // The caller disposes the image, so the hands must be done even after a failure.
+            early?.ContinueWith(_ => { }, TaskContinuationOptions.ExecuteSynchronously).Wait();
+        }
         if (body.Length == 0 && face.Length == FaceLandmark.Count)
         {
             var chin = XY(face[FaceLandmark.Chin]);
@@ -154,7 +167,7 @@ internal sealed class Tracker : IDisposable
                 (body, visible, world) = GetBody(image, whole, false);
             }
         }
-        var hands = GetHands(image, whole, body, visible);
+        var hands = early?.GetAwaiter().GetResult() ?? GetHands(image, whole, body, visible);
         return new(
             image.Width,
             image.Height,

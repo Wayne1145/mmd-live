@@ -25,6 +25,12 @@ internal readonly record struct Crop(Vector2 Center, float Side, float Angle = 0
 // One ONNX model on DirectML. Reuses its crop buffers, so one instance serves one thread.
 internal sealed class GpuModel : IDisposable
 {
+    static readonly float[] UnsignedLevels = Levels(1f / 255, 0),
+        SignedLevels = Levels(2f / 255, -1);
+
+    static float[] Levels(float scale, float bias) =>
+        Enumerable.Range(0, 256).Select(v => v * scale + bias).ToArray();
+
     readonly InferenceSession session;
     readonly string input;
     readonly int[] shape;
@@ -125,11 +131,16 @@ internal sealed class GpuModel : IDisposable
             values = new float[area * 3];
         var value = values;
         var ptr = (byte*)pixels.DataPointer;
-        float scale = signed ? 2f / 255 : 1f / 255,
-            bias = signed ? -1 : 0;
-        for (int i = 0; i < area; i++)
-        for (int c = 0; c < 3; c++)
-            value[nchw ? c * area + i : i * 3 + c] = ptr[i * 3 + 2 - c] * scale + bias;
+        var level = signed ? SignedLevels : UnsignedLevels;
+        // Red, green and blue planes, or the three interleaved.
+        int plane = nchw ? area : 1,
+            stride = nchw ? 1 : 3;
+        for (int i = 0, at = 0; i < area; i++, at += stride, ptr += 3)
+        {
+            value[at] = level[ptr[2]];
+            value[at + plane] = level[ptr[1]];
+            value[at + plane * 2] = level[ptr[0]];
+        }
         PrepareMilliseconds += System
             .Diagnostics.Stopwatch.GetElapsedTime(start)
             .TotalMilliseconds;

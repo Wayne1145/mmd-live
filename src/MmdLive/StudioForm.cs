@@ -47,31 +47,29 @@ internal sealed class StudioForm : Form
 {
     readonly OutputWindow output = new();
     readonly TrackingPreview preview = new();
+    readonly GlassView glass = new();
+    readonly ConsoleScene scene = new();
     readonly Switch showBones = new() { Text = "显示骨骼" };
     readonly TextBox boneNames = new()
     {
-        Dock = DockStyle.Fill,
         Multiline = true,
         ReadOnly = true,
         Visible = false,
-        ScrollBars = ScrollBars.Vertical,
         AccessibleName = "本帧驱动骨名",
         BorderStyle = BorderStyle.None,
     };
     string displayedNames = "";
-    long lastPreview;
-    bool previewDirty = true;
     readonly PopUpButton adapter = new(),
         camera = new();
     readonly Segmented source = new("摄像头", "视频", "图片"),
         mode = new("半身", "全身"),
         lightSelector = new("主光", "补光", "轮廓光");
-    readonly Slider azimuth = new("水平方位", -180, 180, "°"),
-        elevation = new("仰角", -90, 90, "°"),
-        power = new("强度", 0, 250, "%"),
-        zoom = new("缩放", 50, 200, "%");
+    readonly Slider azimuth = new("水平方位", -180, 180, 0, "°"),
+        elevation = new("仰角", -90, 90, 0, "°"),
+        power = new("强度", 0, 250, 100, "%"),
+        zoom = new("缩放", 50, 200, 100, "%");
     readonly ColorWell color = new() { AccessibleName = "灯光颜色" };
-    readonly PushButton startStop = new() { AccessibleName = "开始或停止输入", Capsule = true },
+    readonly PushButton startStop = new() { AccessibleName = "开始或停止输入", Glass = true },
         chooseFile = new() { Text = "选择…" },
         calibrate = new() { Text = "校准", Width = 64 };
     readonly Label modelName = TextLabel(),
@@ -80,6 +78,7 @@ internal sealed class StudioForm : Form
         noCamera = Footer(""),
         trackingState = TextLabel("未开始输入"),
         trackingDetails = Secondary(IdleHint),
+        caption = TextLabel(),
         notice = Footer(CalibrationHint);
     const string IdleHint = "在右侧选择输入源，然后点按“开始”。";
     const string CalibrationHint = "正对镜头、表情放松时校准，作为角色的默认表情和姿势。";
@@ -88,7 +87,9 @@ internal sealed class StudioForm : Form
         leftHandMark = new("左手"),
         rightHandMark = new("右手");
     Control cameraRow = null!,
-        fileRow = null!;
+        fileRow = null!,
+        toolbar = null!;
+    ScrollColumn inspector = null!;
     readonly ToolTip tips = new() { InitialDelay = 300, AutoPopDelay = 12000 };
     string? chosenVideo,
         chosenImage;
@@ -98,7 +99,17 @@ internal sealed class StudioForm : Form
     readonly System.Windows.Forms.Timer autosave = new() { Interval = 2000 };
     readonly PlaybackMetrics? metrics;
     bool rendering;
-    long nextFrame;
+    readonly AvatarLoop avatar = new();
+    readonly Spring opened = new(0, 240, 22);
+    // Movements of the interface, on screens fast enough to show them all.
+    readonly Pace motion = new(144);
+    readonly Pull barPull = new(16);
+    // An input frame that waits for the avatar to take up its pose, so both appear together.
+    Bitmap? waiting;
+    InputSample waitingFor = InputSample.Empty;
+    long waitingSince;
+    AvatarPose? shownPose;
+    GlassView.Sheet[] sheets = [];
     readonly SemaphoreSlim switching = new(1, 1);
     readonly string settingsPath;
     Renderer? renderer;
@@ -109,6 +120,9 @@ internal sealed class StudioForm : Form
     bool loading,
         closing;
     long lastStatus;
+    long rateStart;
+    long rateCaptured;
+    string rates = "";
 
     public StudioForm(string[] launch)
     {
@@ -181,6 +195,14 @@ internal sealed class StudioForm : Form
                 output.Hide();
             }
         };
+        avatar.Drawn = (m, stamp) =>
+        {
+            if (metrics?.Record(m, stamp) != true)
+                return;
+            avatar.Drawn = null;
+            BeginInvoke(Close);
+        };
+        RenderClock.Sharpen();
         Application.Idle += OnIdle;
         Shown += async (_, _) =>
             await WithSwitch(async () =>
@@ -225,7 +247,11 @@ internal sealed class StudioForm : Form
             autosave.Dispose();
             Application.Idle -= OnIdle;
             Save();
+            avatar.Dispose();
             input?.Dispose();
+            waiting?.Dispose();
+            glass.Detach();
+            motion.Dispose();
             renderer?.Dispose();
             output.Close();
         };
@@ -272,8 +298,10 @@ internal sealed class StudioForm : Form
             Text = text,
             AutoSize = true,
             Font = Theme.Subheadline(),
-            MaximumSize = new Size(InspectorWidth - 52, 0),
-            Margin = new Padding(12, 0, 0, 0),
+            MaximumSize = new Size(InspectorWidth - 40, 0),
+            // Measured the way it is drawn.
+            UseCompatibleTextRendering = true,
+            Margin = Padding.Empty,
         };
         Theme.Bind(label, () => label.ForeColor = Theme.Secondary);
         return label;
@@ -326,43 +354,16 @@ internal sealed class StudioForm : Form
                 ForeColor = Theme.Label;
             }
         );
-        var root = new TableLayoutPanel
+        var bar = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
             ColumnCount = 2,
             RowCount = 1,
+            Padding = new Padding(20, 0, 12, 0),
         };
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, InspectorWidth));
-        Controls.Add(root);
-
-        // Content: a toolbar with the state and the one primary action, then the picture.
-        var content = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 3,
-            Margin = Padding.Empty,
-        };
-        content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        content.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
-        content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        root.Controls.Add(content, 0, 0);
-
-        var toolbar = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 3,
-            RowCount = 1,
-            Margin = Padding.Empty,
-            Padding = new Padding(16, 0, 16, 0),
-        };
-        toolbar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        toolbar = bar;
         var titles = new TableLayoutPanel
         {
             ColumnCount = 1,
@@ -386,20 +387,9 @@ internal sealed class StudioForm : Form
             Margin = new Padding(8, 0, 6, 0),
         };
         marks.Controls.AddRange([faceMark, bodyMark, leftHandMark, rightHandMark]);
-        startStop.Size = new Size(92, 34);
         startStop.Font = Theme.Headline();
-        startStop.Anchor = AnchorStyles.Right;
-        startStop.Margin = Padding.Empty;
-        toolbar.Controls.Add(titles, 0, 0);
-        toolbar.Controls.Add(marks, 1, 0);
-        toolbar.Controls.Add(startStop, 2, 0);
-        content.Controls.Add(toolbar, 0, 0);
-
-        preview.Margin = Padding.Empty;
-        content.Controls.Add(preview, 0, 1);
-        boneNames.Margin = new Padding(16, 8, 16, 8);
-        // Three whole lines, in the 96-DPI pixels that ScaleForDpi expects.
-        boneNames.Height = (int)MathF.Ceiling(3 * Font.GetHeight(96)) + 2;
+        bar.Controls.Add(titles, 0, 0);
+        bar.Controls.Add(marks, 1, 0);
         Theme.Bind(
             boneNames,
             () =>
@@ -408,28 +398,20 @@ internal sealed class StudioForm : Form
                 boneNames.ForeColor = Theme.Secondary;
             }
         );
-        content.Controls.Add(boneNames, 0, 2);
-
-        // Inspector: settings of the picture, beside it and edge to edge, most needed first.
-        var inspector = new ScrollColumn(new Padding(16, 14, 0, 16))
+        caption.Font = Theme.Headline();
+        caption.Visible = false;
+        // Settings of the picture, beside it and up to the window's edges, most needed first.
+        inspector = new ScrollColumn(new Padding(16, 4, 0, 16));
+        // The glass shows all of these; the picture area comes last because it lies below the rest.
+        Controls.AddRange([glass, startStop, bar, inspector, caption, boneNames, preview]);
+        void Group(string title, params Control[] rows)
         {
-            Dock = DockStyle.Fill,
-            Margin = Padding.Empty,
-        };
-        root.Controls.Add(inspector, 1, 0);
-        void Group(string title, FormGroup group, params Label[] footers)
-        {
-            var heading = new Label
-            {
-                Text = title,
-                Font = Theme.Headline(),
-                AutoSize = true,
-                Margin = new Padding(12, inspector.Rows.Count == 0 ? 0 : 16, 0, 6),
-            };
-            group.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, InspectorWidth - 56));
-            inspector.Rows.Add(heading);
+            var heading = TextLabel(title);
+            heading.Font = Theme.Headline();
+            heading.Height = 28;
+            var group = new FormGroup([heading, .. rows]) { Ruled = inspector.Rows.Count > 0 };
+            group.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, InspectorWidth - 40));
             inspector.Rows.Add(group);
-            inspector.Rows.AddRange(footers);
         }
 
         var refresh = new PushButton
@@ -443,7 +425,7 @@ internal sealed class StudioForm : Form
         cameraRow = Row("设备", true, camera, refresh);
         fileRow = Row("文件", true, fileName, chooseFile);
         chooseFile.Width = 68;
-        Group("输入源", new FormGroup(Row(null, true, source), cameraRow, fileRow), noCamera);
+        Group("输入源", Row(null, true, source), cameraRow, fileRow, noCamera);
 
         modelName.Font = Theme.Title();
         modelStats.Font = Theme.Subheadline();
@@ -461,63 +443,54 @@ internal sealed class StudioForm : Form
         model.Controls.Add(modelStats, 0, 1);
         var open = Push("打开模型…", OpenModel, 100);
         var bind = Push("绑定设置…", EditMapping, 100);
-        Group("角色", new FormGroup(model, Halves(open, bind)));
+        Group("角色", model, Halves(open, bind));
 
         Group(
             "画面",
-            new FormGroup(
-                Row("构图", true, mode),
-                zoom,
-                Row(
-                    "OBS 输出",
-                    false,
-                    Push(
-                        "显示窗口",
-                        () =>
-                        {
-                            output.Show();
-                            output.Activate();
-                        },
-                        84
-                    )
+            Row("构图", true, mode),
+            zoom,
+            Row(
+                "OBS 输出",
+                false,
+                Push(
+                    "显示窗口",
+                    () =>
+                    {
+                        output.Show();
+                        output.Activate();
+                    },
+                    84
                 )
             ),
             Footer("在 OBS 添加“游戏捕获”，选择窗口“MMD Live — OBS Output”，并勾选“允许透明”。")
         );
-
-        Group(
-            "追踪",
-            new FormGroup(showBones, Row("中性姿势", false, calibrate)),
-            notice
-        );
+        Group("追踪", showBones, Row("中性姿势", false, calibrate), notice);
 
         calibrate.Click += (_, _) => CalibrateSoon();
         color.Click += (_, _) => ChooseColor();
         Group(
             "灯光",
-            new FormGroup(
-                Row(null, true, lightSelector),
-                azimuth,
-                elevation,
-                power,
-                Row("颜色", false, color),
-                Row(
-                    "全部灯光",
-                    false,
-                    Push(
-                        "恢复默认",
-                        () =>
-                        {
-                            profile.Lights = new();
-                            RefreshLight();
-                            ApplyProfile();
-                        },
-                        84
-                    )
+            Row(null, true, lightSelector),
+            azimuth,
+            elevation,
+            power,
+            Row("颜色", false, color),
+            Row(
+                "全部灯光",
+                false,
+                Push(
+                    "恢复默认",
+                    () =>
+                    {
+                        profile.Lights = new();
+                        RefreshLight();
+                        ApplyProfile();
+                    },
+                    84
                 )
             )
         );
-        Group("高级", new FormGroup(Row("显卡", true, adapter)));
+        Group("高级", Row("显卡", true, adapter));
         // Scrolling ignores the bottom padding of the column.
         inspector.Rows.Add(new Panel { Height = 16, Width = 1, Margin = Padding.Empty });
         Shown += (_, _) => inspector.ToTop();
@@ -525,16 +498,72 @@ internal sealed class StudioForm : Form
         showBones.CheckedChanged += (_, _) =>
         {
             preview.ShowBones = showBones.Checked;
-            boneNames.Visible = showBones.Checked;
-            SetBoneNames("");
+            avatar.TraceBones = showBones.Checked;
+            if (showBones.Checked)
+                boneNames.Visible = caption.Visible = true;
+            opened.To(showBones.Checked ? 1 : 0, OpenBones);
+            // A still image brings no new frame that would redraw them.
+            shownPose = null;
+            ShowMarks();
             UpdatePreviewVisibility();
-            previewDirty = true;
             if (!loading)
                 profile.ShowBones = showBones.Checked;
         };
-        Resize += (_, _) => UpdatePreviewVisibility();
-        preview.Resize += (_, _) => UpdatePreviewVisibility();
         UpdateInputUi();
+        sheets =
+        [
+            .. new[] { toolbar, startStop, inspector.Content, inspector.Knob, caption, boneNames }.Select(glass.Add),
+        ];
+        inspector.Changed += glass.Touch;
+        Pullable(toolbar);
+    }
+
+    void Pullable(Control c)
+    {
+        c.MouseDown += (_, e) => barPull.Down(c.PointToScreen(e.Location));
+        c.MouseMove += (_, e) => barPull.Move(c.PointToScreen(e.Location), Theme.Dpi(this), glass.Touch);
+        c.MouseUp += (_, _) => barPull.Up(glass.Touch);
+        foreach (Control child in c.Controls)
+            Pullable(child);
+    }
+
+    void OpenBones()
+    {
+        preview.Opened = opened.Value;
+        if (opened.Value == 0)
+            boneNames.Visible = caption.Visible = false;
+        PlaceBones();
+        glass.Touch();
+    }
+
+    // The toolbar floats over the picture; the inspector reaches the window's edges.
+    protected override void OnLayout(LayoutEventArgs e)
+    {
+        base.OnLayout(e);
+        if (inspector == null || ClientSize.Width < 2)
+            return;
+        float k = Theme.Dpi(this);
+        int P(float n) => (int)MathF.Round(n * k);
+        int width = ClientSize.Width,
+            height = ClientSize.Height,
+            side = P(InspectorWidth),
+            gap = P(12);
+        glass.Bounds = preview.Bounds = new(0, 0, width, height);
+        preview.Covered = side;
+        inspector.Bounds = new(width - side, 0, side, height);
+        startStop.Bounds = new(width - side - gap - P(92), gap, P(92), P(48));
+        toolbar.Bounds = new(gap, gap, Math.Max(1, startStop.Left - 2 * gap + P(2)), P(48));
+        PlaceBones();
+        UpdatePreviewVisibility();
+    }
+
+    void PlaceBones()
+    {
+        float k = Theme.Dpi(this);
+        int P(float n) => (int)MathF.Round(n * k);
+        var plate = preview.Plate;
+        caption.Bounds = new(plate.X + P(13), plate.Y + P(10), Math.Max(1, plate.Width - P(26)), P(20));
+        boneNames.Bounds = new(plate.X + P(13), plate.Y + P(34), Math.Max(1, plate.Width - P(26)), P(62));
     }
 
     static TableLayoutPanel Halves(Control left, Control right)
@@ -572,6 +601,7 @@ internal sealed class StudioForm : Form
         {
             Theme.TitleBar(this);
             Invalidate(true);
+            glass.Redraw();
         }
     }
 
@@ -691,20 +721,26 @@ internal sealed class StudioForm : Form
     async Task RebuildRenderer()
     {
         rendering = false;
+        avatar.Use(null, null, null);
         Save();
         if (input != null)
         {
             await input.Stop();
             input.Dispose();
         }
+        glass.Detach();
         renderer?.Dispose();
         var gpu = (GraphicsAdapter)adapter.SelectedItem!;
         renderer = new Renderer(output.Handle, gpu.Index, 1920, 1080);
+        glass.Attach(renderer, avatar.Gate);
         preview.ClearFrame();
         input = new MotionInput(gpu.Index);
         UpdatePreviewVisibility();
         await LoadModel(modelFile);
-        rendering = !closing;
+        if (closing)
+            return;
+        avatar.Use(renderer, input, glass.Surface);
+        rendering = true;
     }
 
     async Task LoadModel(string path)
@@ -726,14 +762,14 @@ internal sealed class StudioForm : Form
             : new StudioProfile();
         rig.Bind(preset.Bones, preset.Morphs);
         rig.Neutral = preset.Neutral;
-        renderer!.Load(rig);
+        lock (avatar.Gate)
+            renderer!.Load(rig);
         modelFile = path;
         profileFile = storage;
         profile = preset;
         loading = true;
         mode.SelectedIndex = profile.FullBody ? 1 : 0;
         showBones.Checked = profile.ShowBones;
-        previewDirty = true;
         zoom.Value = (int)MathF.Round(profile.Zoom * 100);
         loading = false;
         RefreshLight();
@@ -774,7 +810,7 @@ internal sealed class StudioForm : Form
         if (input != null)
             input.PreviewArea =
                 WindowState == FormWindowState.Minimized ? null : new(preview.InputSize);
-        previewDirty = true;
+        avatar.Retrace();
     }
 
     async Task StartInput(Source source)
@@ -794,7 +830,8 @@ internal sealed class StudioForm : Form
             chosenImage = source.Path;
         preview.ClearFrame();
         UpdatePreviewVisibility();
-        renderer?.Rig?.ResetLiveTracking();
+        lock (avatar.Gate)
+            renderer?.Rig?.ResetLiveTracking();
         inputActive = true;
         UpdateInputUi();
         await input.Start(source);
@@ -857,14 +894,19 @@ internal sealed class StudioForm : Form
     {
         if (renderer?.Rig is not { } rig || input == null)
             return;
-        rig.ResetPoseOrigin();
-        if (input.Latest.Expressions.Length != 52)
+        var seen = input.Latest;
+        lock (avatar.Gate)
+        {
+            rig.ResetPoseOrigin();
+            if (seen.Expressions.Length == 52)
+                rig.Calibrate(seen);
+        }
+        if (seen.Expressions.Length != 52)
         {
             Notify("没有看到完整的脸。先开始输入，正对镜头后再校准。");
             return;
         }
-        renderer.Rig.Calibrate(input.Latest);
-        profile.Neutral = renderer.Rig.Neutral;
+        profile.Neutral = rig.Neutral;
         Save();
         Notify($"已校准，{DateTime.Now:HH:mm:ss}。");
     }
@@ -880,7 +922,8 @@ internal sealed class StudioForm : Form
         {
             profile.Bones = dialog.Bones;
             profile.Morphs = dialog.Morphs;
-            rig.Bind(profile.Bones, profile.Morphs);
+            lock (avatar.Gate)
+                rig.Bind(profile.Bones, profile.Morphs);
             Save();
         }
     }
@@ -939,10 +982,13 @@ internal sealed class StudioForm : Form
     {
         if (loading || renderer is null)
             return;
-        previewDirty = true;
-        renderer.Lights = profile.Lights;
-        renderer.FullBody = profile.FullBody = mode.SelectedIndex == 1;
-        renderer.Zoom = profile.Zoom = zoom.Value / 100f;
+        lock (avatar.Gate)
+        {
+            renderer.Lights = profile.Lights;
+            renderer.FullBody = profile.FullBody = mode.SelectedIndex == 1;
+            renderer.Zoom = profile.Zoom = zoom.Value / 100f;
+        }
+        avatar.Retrace();
     }
 
     void Save()
@@ -998,63 +1044,169 @@ internal sealed class StudioForm : Form
     {
         while (rendering && !closing && !RenderClock.HasMessages())
         {
-            long now = Stopwatch.GetTimestamp();
-            double wait = (nextFrame - now) * 1000.0 / Stopwatch.Frequency;
-            if (wait > 1)
-            {
-                RenderClock.Wait((int)wait);
-                continue;
-            }
-            if (now < nextFrame)
-            {
-                Thread.Yield();
-                continue;
-            }
-            nextFrame =
-                Math.Max(now - Stopwatch.Frequency / 60, nextFrame) + Stopwatch.Frequency / 60;
+            if (Spring.Moving)
+                motion.Wait();
+            else
+                RenderClock.WaitForScreen();
             Frame();
         }
+    }
+
+    void ShowMarks()
+    {
+        var (picture, card) = preview.Marks();
+        lock (avatar.Gate)
+            glass.Surface?.SetMarks(picture, card);
+        glass.Touch();
+    }
+
+    void ShowConsole()
+    {
+        if (WindowState == FormWindowState.Minimized || renderer == null)
+            return;
+        float k = Theme.Dpi(this);
+        caption.Text = showBones.Checked ? preview.Caption : "";
+        scene.Scale = k;
+        (scene.Dark, scene.Solid) = (Theme.Dark, Theme.Solid);
+        scene.Picture = preview.Picture;
+        scene.Card = preview.Card;
+        scene.CardCrop = preview.CardCrop(renderer.Size);
+        scene.Plate = preview.Plate;
+        scene.Pointer = PointToClient(Cursor.Position);
+        (scene.FadeTop, scene.FadeBottom) = inspector.Hidden;
+        System.Numerics.Vector4 Tint(Color c, float amount) =>
+            new(c.R / 255f, c.G / 255f, c.B / 255f, amount);
+        var clear = Theme.Dark ? Tint(Color.FromArgb(0x22, 0x22, 0x26), .5f) : Tint(Color.White, .56f);
+        var thick = Theme.Dark ? Tint(Color.FromArgb(0x1E, 0x1E, 0x22), .68f) : Tint(Color.FromArgb(0xF7, 0xF7, 0xFA), .74f);
+        scene.Glass.Clear();
+        // Beyond three edges of the window, so that only the edge beside the picture bends light.
+        float beyond = 60 * k;
+        scene.Glass.Add(
+            new(new(inspector.Left, -beyond, inspector.Width + beyond, Height + 2 * beyond), 1, 2, thick)
+        );
+        var bar = barPull.Shape(toolbar.Bounds, k);
+        scene.Glass.Add(
+            new(bar, bar.Height / 2, 2, clear, Glow: barPull.Held ? .8f : 0, Flow: barPull.Flow * .5f)
+        );
+        // Glass swells a little under the finger and swings back when let go.
+        float swell = 1 + .07f * startStop.Pressed;
+        var button = startStop.Pull.Shape(
+            RectangleF.Inflate(
+                startStop.Bounds,
+                startStop.Width * (swell - 1) / 2,
+                startStop.Height * (swell - 1) / 2
+            ),
+            3 * k
+        );
+        scene.Glass.Add(
+            new(
+                button,
+                button.Height / 2,
+                2,
+                System.Numerics.Vector4.Lerp(clear, Tint(Theme.Accent, .84f), startStop.Filled),
+                startStop.Pressed,
+                startStop.Lit,
+                startStop.Pull.Flow * .7f
+            )
+        );
+        static SheetPlace At(Control c, float alpha = 1) => new(c.Bounds, Alpha: alpha);
+        // What is drawn on moving glass moves and stretches with it.
+        static SheetPlace On(Control c, RectangleF box) =>
+            new(
+                new(box.X + (box.Width - c.Width) / 2, box.Y + (box.Height - c.Height) / 2, 0, 0),
+                box.Width / c.Width,
+                box.Height / c.Height
+            );
+        var knob = inspector.Knob.Bounds;
+        knob.Offset(inspector.Location);
+        float open = Math.Clamp(opened.Value, 0, 1);
+        SheetPlace[] places =
+        [
+            On(toolbar, bar),
+            On(startStop, button),
+            new(new(inspector.Left, -inspector.Offset, 0, 0), Fades: true),
+            new(knob, Alpha: inspector.KnobAlpha),
+            At(caption, alpha: open),
+            At(boneNames, alpha: open),
+        ];
+        glass.Show(scene, sheets.Zip(places));
+    }
+
+    // Takes the newest input picture, but with bones shown only once the avatar follows it too.
+    bool TakePicture(out InputSample sample)
+    {
+        sample = input!.Read(out var bitmap);
+        if (bitmap != null)
+        {
+            waiting?.Dispose();
+            if (waiting == null)
+                waitingSince = Stopwatch.GetTimestamp();
+            (waiting, waitingFor) = (bitmap, sample);
+        }
+        if (
+            waiting == null
+            || showBones.Checked
+                && !ReferenceEquals(avatar.Pose?.Sample, waitingFor)
+                && Stopwatch.GetElapsedTime(waitingSince).TotalMilliseconds < 40
+        )
+            return false;
+        bool resized = preview.Picture.Size != waiting.Size;
+        preview.SetInput(waitingFor, waiting.Size);
+        lock (avatar.Gate)
+            glass.Surface?.SetPicture(waiting);
+        waiting.Dispose();
+        waiting = null;
+        if (resized)
+            PlaceBones();
+        return true;
     }
 
     void Frame()
     {
         if (renderer == null || input == null)
             return;
-        var sample = input.Read(out var bitmap);
+        bool arrived = TakePicture(out var sample);
         var m = sample.Detected;
         long now = Environment.TickCount64;
-        if (bitmap != null)
-            preview.SetInput(sample, bitmap);
-        else if (sample.Stamp == 0)
+        if (sample.Stamp == 0 && preview.Sample.Stamp != 0)
         {
+            waiting?.Dispose();
+            waiting = null;
             preview.ClearFrame();
             SetBoneNames("");
+            glass.Touch();
         }
-        bool compare =
-            input.PreviewArea != null
-            && showBones.Checked
-            && sample.Stamp != 0
-            && ReferenceEquals(preview.Sample, sample);
-        long frameTime = Stopwatch.GetTimestamp();
-        var driven = renderer.Rig?.ApplySample(sample, renderer.FullBody, frameTime);
-        renderer.Rig?.StepPhysics(frameTime);
-        var trace =
-            compare && (bitmap != null || previewDirty || now - lastPreview >= 200) ? driven : null;
-        renderer.Render(
-            preview: trace == null ? null : preview.AvatarBuffer(renderer.ThumbnailSize)
-        );
-        if (trace != null && renderer.Rig is { } rig)
+        var pose = avatar.Pose;
+        bool posed =
+            showBones.Checked
+            && pose != null
+            && !ReferenceEquals(pose, shownPose)
+            && ReferenceEquals(pose.Sample, preview.Sample);
+        if (posed)
         {
-            var snapshot = rig.Snapshot(trace, sample.Detected);
-            preview.SetPose(snapshot, renderer.ViewProjection, renderer.FullBody);
-            SetBoneNames(string.Join("  ·  ", snapshot.Bones.Select(b => b.Name)));
-            previewDirty = false;
-            lastPreview = now;
+            shownPose = pose;
+            preview.SetPose(pose!.Bones, pose.View, pose.FullBody);
+            SetBoneNames(string.Join("  ·  ", pose.Bones.Bones.Select(b => ChineseNames.Of(b.Name))));
         }
-        if (metrics?.Record(m, sample.Stamp) == true)
+        if (arrived || posed)
+            ShowMarks();
+        Spring.Advance();
+        // Without input the avatar itself fills the picture area.
+        bool idle = sample.Stamp == 0;
+        if (idle && WindowState != FormWindowState.Minimized)
+            lock (avatar.Gate)
+                glass.Surface?.TakeAvatar();
+        if (idle || arrived || glass.Dirty)
+            ShowConsole();
+        if (now - rateStart >= 1000)
         {
-            BeginInvoke(Close);
-            return;
+            double seconds = (now - rateStart) / 1000.0;
+            double captured = (input.Captured - rateCaptured) / seconds;
+            rates =
+                (captured > 0 ? $"输入 {captured:0} fps    " : "")
+                + $"角色 {avatar.TakeFrames() / seconds:0} fps    ";
+            rateStart = now;
+            rateCaptured = input.Captured;
         }
         if (now - lastStatus >= 250)
         {
@@ -1071,7 +1223,7 @@ internal sealed class StudioForm : Form
             leftHandMark.Set(live && m.Hands.Any(h => h.Left));
             rightHandMark.Set(live && m.Hands.Any(h => !h.Left));
             trackingDetails.Text =
-                live ? $"每帧推理 {m.Milliseconds:0} 毫秒"
+                live ? $"{rates}每帧推理 {m.Milliseconds:0} 毫秒"
                 : inputActive ? ""
                 : IdleHint;
         }
@@ -1083,8 +1235,11 @@ internal sealed class MappingDialog : Form
     public Dictionary<string, string> Bones { get; } = new();
     public Dictionary<string, string> Morphs { get; } = new();
 
+    readonly Font symbols = Theme.Symbols(7f);
+
     public MappingDialog(AvatarRig rig, StudioProfile profile)
     {
+        Disposed += (_, _) => symbols.Dispose();
         Text = "角色绑定";
         ClientSize = new Size(600, 460);
         StartPosition = FormStartPosition.CenterParent;
@@ -1096,6 +1251,7 @@ internal sealed class MappingDialog : Form
         HandleCreated += (_, _) => Theme.TitleBar(this);
         Load += (_, _) => StudioForm.ScaleForDpi(this);
         var tables = new Panel { Dock = DockStyle.Fill };
+        tables.SizeChanged += (_, _) => Theme.RoundRegion(tables, 14);
         var tabs = new Segmented("骨骼", "表情") { Dock = DockStyle.Top };
         Controls.Add(tables);
         Controls.Add(new Panel { Dock = DockStyle.Top, Height = 12 });
@@ -1116,7 +1272,7 @@ internal sealed class MappingDialog : Form
                 EnableHeadersVisualStyles = false,
                 BorderStyle = BorderStyle.None,
                 BackgroundColor = Theme.Group,
-                GridColor = Theme.Separator,
+                GridColor = Theme.Over(Theme.Separator, Theme.Group),
                 CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal,
                 ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None,
                 ColumnHeadersHeight = 34,
@@ -1125,14 +1281,14 @@ internal sealed class MappingDialog : Form
             };
             grid.DefaultCellStyle.BackColor = Theme.Group;
             grid.DefaultCellStyle.ForeColor = Theme.Label;
-            grid.DefaultCellStyle.SelectionBackColor = Theme.Track;
+            grid.DefaultCellStyle.SelectionBackColor = Theme.Over(Theme.Track, Theme.Group);
             grid.DefaultCellStyle.SelectionForeColor = Theme.Label;
             grid.DefaultCellStyle.Padding = new Padding(8, 0, 8, 0);
             grid.ColumnHeadersDefaultCellStyle = new(grid.DefaultCellStyle)
             {
-                BackColor = Theme.Window,
+                BackColor = Theme.Group,
                 ForeColor = Theme.Secondary,
-                SelectionBackColor = Theme.Window,
+                SelectionBackColor = Theme.Group,
                 SelectionForeColor = Theme.Secondary,
             };
             Load += (_, _) =>
@@ -1149,14 +1305,57 @@ internal sealed class MappingDialog : Form
             {
                 HeaderText = "模型名称",
                 FlatStyle = FlatStyle.Flat,
+                DisplayStyle = DataGridViewComboBoxDisplayStyle.Nothing,
             };
-            list.Items.Add("");
-            list.Items.AddRange(actual.Distinct().Order().Cast<object>().ToArray());
+            var choices = ChineseNames.Choices(actual.Where(n => n.Length > 0));
+            choices.Insert(0, new("", ""));
+            list.DisplayMember = "Key";
+            list.ValueMember = "Value";
+            list.DataSource = choices;
             grid.Columns.Add(list);
+            // The system's arrow is a square block; a plain chevron takes its place.
+            grid.CellPainting += (_, e) =>
+            {
+                if (e.ColumnIndex != 1 || e.RowIndex < 0)
+                    return;
+                e.Paint(e.ClipBounds, e.PaintParts);
+                int arrow = (int)(28 * Theme.Dpi(this));
+                var box = e.CellBounds;
+                Theme.Text(
+                    e.Graphics!,
+                    "\uE70D",
+                    symbols,
+                    new(box.Right - arrow, box.Y, arrow, box.Height),
+                    Theme.Secondary
+                );
+                e.Handled = true;
+            };
+            void Trim(object? sender, EventArgs e)
+            {
+                var menu = (ComboBox)sender!;
+                menu.Region = new(new Rectangle(0, 0, menu.Width - (int)(20 * Theme.Dpi(this)), menu.Height));
+            }
+            void Round(object? sender, EventArgs e) => Theme.RoundList((ComboBox)sender!);
+            grid.EditingControlShowing += (_, e) =>
+            {
+                if (e.Control is not ComboBox menu)
+                    return;
+                menu.SizeChanged -= Trim;
+                menu.SizeChanged += Trim;
+                menu.DropDown -= Round;
+                menu.DropDown += Round;
+                Trim(menu, EventArgs.Empty);
+            };
+            grid.CellClick += (_, e) =>
+            {
+                if (e.ColumnIndex == 1 && e.RowIndex >= 0 && grid.EditingControl is ComboBox menu)
+                    menu.DroppedDown = true;
+            };
             foreach (var key in canonical.Distinct())
             {
-                int i = grid.Rows.Add(key, "");
-                if (values.TryGetValue(key, out var value) && list.Items.Contains(value))
+                int i = grid.Rows.Add(ChineseNames.Of(key), "");
+                grid.Rows[i].Tag = key;
+                if (values.TryGetValue(key, out var value) && choices.Any(c => c.Value == value))
                     grid.Rows[i].Cells[1].Value = value;
             }
             return grid;
@@ -1232,7 +1431,7 @@ internal sealed class MappingDialog : Form
                     if (
                         r.Cells[1].Value is string v
                         && v.Length > 0
-                        && r.Cells[0].Value is string key
+                        && r.Tag is string key
                     )
                         d[key] = v;
             }

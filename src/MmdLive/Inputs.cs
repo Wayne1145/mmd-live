@@ -31,19 +31,19 @@ internal sealed class MotionInput : IDisposable
     readonly PreviewMailbox frames = new();
     // Where the preview draws the input, or null while it is hidden and no image is needed.
     public volatile PreviewArea? PreviewArea;
-    public Motion Latest
-    {
-        get
-        {
-            var sample = frames.Latest;
-            return sample.Expired(Stopwatch.GetTimestamp()) ? Motion.Empty : sample.Detected;
-        }
-    }
+    public Motion Latest => Sample.Detected;
+
+    public InputSample Sample => Current(frames.Latest);
+
+    InputSample Current(InputSample sample) =>
+        stop?.IsCancellationRequested != true && !sample.Expired(Stopwatch.GetTimestamp())
+            ? sample
+            : InputSample.Empty;
 
     public InputSample Read(out Bitmap? preview)
     {
-        var sample = frames.Read(out preview);
-        if (stop?.IsCancellationRequested != true && !sample.Expired(Stopwatch.GetTimestamp()))
+        var sample = Current(frames.Read(out preview));
+        if (sample.Stamp != 0)
             return sample;
         preview?.Dispose();
         preview = null;
@@ -51,11 +51,15 @@ internal sealed class MotionInput : IDisposable
     }
 
     string status = "等待输入";
+    long captured;
     string? failure;
 
     // Why the last source ended by itself, or null while it runs or after a normal stop.
     public string? Failure => Volatile.Read(ref failure);
     public string Status => Volatile.Read(ref status);
+
+    // Frames read from the camera or video so far. A still image does not count.
+    public long Captured => Volatile.Read(ref captured);
 
     public MotionInput(int adapter) => this.adapter = adapter;
 
@@ -184,8 +188,8 @@ internal sealed class MotionInput : IDisposable
                     clock.Restart();
                     continue;
                 }
-                status =
-                    $"{(camera ? "摄像头" : "视频")}   {frame.Width} × {frame.Height}   {fps:0.#} fps";
+                status = $"{(camera ? "摄像头" : "视频")}   {frame.Width} × {frame.Height}";
+                Interlocked.Increment(ref captured);
                 if (!writer.TryWrite(new StampedFrame(frame, Stopwatch.GetTimestamp())))
                     frame.Dispose();
                 frameNo++;

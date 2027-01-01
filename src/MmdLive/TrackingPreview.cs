@@ -6,24 +6,25 @@ using MmdLive.Tracking;
 
 namespace MmdLive;
 
-// This control lives in the console. The OBS swap chain never receives input pixels or debug drawing.
+// Lays out the pictures of the console and draws the skeletons over them. The pictures themselves
+// are drawn by GlassSurface. The OBS swap chain never receives input pixels or debug drawing.
 internal sealed class TrackingPreview : Control
 {
     static readonly Color RawColor = Color.FromArgb(59, 237, 215),
         RigColor = Color.FromArgb(255, 176, 66);
-    readonly Pen rawPen = new(RawColor, 1.65f),
-        rigPen = new(RigColor, 2f);
+    readonly Pen rawPen = new(RawColor, 2.2f),
+        rigPen = new(RigColor, 2.8f);
     readonly SolidBrush rawDot = new(RawColor),
         rigDot = new(RigColor);
-    readonly SolidBrush panel = new(Color.FromArgb(0x2A, 0x2A, 0x2D));
     readonly List<(PointF Point, string Name)> hits = [];
-    Bitmap? inputImage,
-        avatar;
+    Bitmap? inputMarks,
+        cardMarks;
     RigSnapshot? pose;
     Matrix4x4 projection;
     bool fullBody;
     Point? pointer;
     bool showBones;
+    Size pictureSize;
 
     [System.ComponentModel.DefaultValue(false)]
     internal bool ShowBones
@@ -35,51 +36,40 @@ internal sealed class TrackingPreview : Control
             pose = null;
             pointer = null;
             hits.Clear();
-            Invalidate();
         }
     }
     public InputSample Sample { get; private set; } = InputSample.Empty;
 
     public TrackingPreview()
     {
-        Dock = DockStyle.Fill;
-        BackColor = Theme.Stage;
-        ForeColor = Theme.OnStage;
-        DoubleBuffered = true;
-        ResizeRedraw = true;
+        SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
         AccessibleName = "追踪预览画面";
     }
 
-    public void SetInput(InputSample sample, Bitmap bitmap)
+    // The part of the window that the inspector leaves free.
+    Rectangle Stage => new(0, 0, Math.Max(1, Width - Covered), Height);
+
+    [System.ComponentModel.DefaultValue(0)]
+    internal int Covered { get; set; }
+
+    // How far the bone view has opened, for the movement between the two layouts.
+    [System.ComponentModel.DefaultValue(0f)]
+    internal float Opened { get; set; }
+
+    public void SetInput(InputSample sample, Size size)
     {
-        inputImage?.Dispose();
-        inputImage = bitmap;
+        pictureSize = size;
         Sample = sample;
         pose = null;
-        Invalidate();
     }
 
     public void ClearFrame()
     {
-        if (inputImage == null)
-            return;
-        inputImage.Dispose();
-        inputImage = null;
+        pictureSize = Size.Empty;
         Sample = InputSample.Empty;
         pose = null;
         pointer = null;
         hits.Clear();
-        Invalidate();
-    }
-
-    public Bitmap AvatarBuffer(Size size)
-    {
-        if (avatar?.Size != size)
-        {
-            avatar?.Dispose();
-            avatar = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
-        }
-        return avatar;
     }
 
     public void SetPose(RigSnapshot snapshot, Matrix4x4 viewProjection, bool full)
@@ -87,21 +77,74 @@ internal sealed class TrackingPreview : Control
         pose = snapshot;
         projection = viewProjection;
         fullBody = full;
-        Invalidate();
     }
 
-    // The caption rows exist only beside the bones; otherwise the picture takes the whole area.
-    int Header => ShowBones ? (int)(30 * Theme.Dpi(this)) : 0;
-    int Footer => ShowBones ? (int)(32 * Theme.Dpi(this)) : 0;
-    const int Gap = 5;
+    // Images that arrive at the size they are shown at stay sharp.
+    internal Size InputSize => Size.Truncate(Frame.Size);
 
-    int InputWidth => ShowBones ? (int)(ClientSize.Width * .62f) : ClientSize.Width;
+    // The stage less the margin around the picture.
+    RectangleF Frame => RectangleF.Inflate(Stage, -Points(12), -Points(12));
 
-    // The input image is fitted into this area. Images that arrive at the fitted size draw fast.
-    Rectangle InputArea =>
-        new(0, Header, InputWidth, Math.Max(1, Height - Header - Footer));
+    float Points(float n) => n * Theme.Dpi(this);
 
-    internal Size InputSize => new(Math.Max(1, InputArea.Width), InputArea.Height);
+    internal Rectangle Picture
+    {
+        get
+        {
+            if (pictureSize.IsEmpty)
+                return Rectangle.Empty;
+            var fit = Fit(new(Frame.Location, InputSize), pictureSize.Width, pictureSize.Height);
+            int w = (int)MathF.Round(fit.Width),
+                h = (int)MathF.Round(fit.Height),
+                spare = Height - h;
+            // Bones need room below the picture; its top edge then slips under the toolbar.
+            float closed = spare / 2f,
+                open = Math.Min(spare, Points(38));
+            return new((Stage.Width - w) / 2, (int)MathF.Round(closed + (open - closed) * Opened), w, h);
+        }
+    }
+
+    // The avatar fills the stage while there is no input, and sits in the corner beside the bones.
+    internal Rectangle Card
+    {
+        get
+        {
+            if (pictureSize.IsEmpty)
+                return Stage;
+            if (Opened <= .01f)
+                return Rectangle.Empty;
+            int margin = (int)Points(12),
+                below = Height - Picture.Height - (int)Points(38),
+                h = (int)Math.Min(Math.Max(below + Picture.Height * .16f, Points(210)), Height * .5f),
+                w = (int)(h * .8f);
+            return new(Stage.Right - margin - w, Height - margin - h + Slide(h + margin), w, h);
+        }
+    }
+
+    // The bone view rises from below the window.
+    int Slide(int distance) => (int)MathF.Round((1 - Opened) * distance * 1.1f);
+
+    // Which part of the wide broadcast frame the card shows, as fractions of it.
+    internal RectangleF CardCrop(Size avatar)
+    {
+        var card = Card;
+        float share = Math.Min(1, (float)avatar.Height / avatar.Width * card.Width / Math.Max(1, card.Height));
+        float tall = Math.Min(1, (float)avatar.Width / avatar.Height * card.Height / Math.Max(1, card.Width));
+        // Wider than the frame: show it whole in width and continue the empty wall above it.
+        return share < 1 || tall >= 1 ? new((1 - share) / 2, 0, share, 1) : new(0, 1 - tall, 1, tall);
+    }
+
+    internal Rectangle Plate
+    {
+        get
+        {
+            if (Opened <= .01f || pictureSize.IsEmpty)
+                return Rectangle.Empty;
+            int margin = (int)Points(12),
+                h = (int)Points(104);
+            return new(margin, Height - margin - h + Slide(h + margin), Math.Max(1, Card.Left - 2 * margin), h);
+        }
+    }
 
     internal static RectangleF Fit(RectangleF bounds, int w, int h)
     {
@@ -117,111 +160,72 @@ internal sealed class TrackingPreview : Control
     static PointF Pixel(RectangleF box, float x, float y, int w, int h) =>
         new(box.X + box.Width * x / w, box.Y + box.Height * y / h);
 
-    const TextFormatFlags TextFlags =
-        TextFormatFlags.VerticalCenter
-        | TextFormatFlags.EndEllipsis
-        | TextFormatFlags.SingleLine
-        | TextFormatFlags.NoPrefix;
-
-    void Label(
-        Graphics g,
-        string text,
-        RectangleF box,
-        Color color,
-        TextFormatFlags flags = TextFlags
-    ) => TextRenderer.DrawText(g, text, Font, Rectangle.Round(box), color, flags);
-
-    protected override void OnPaint(PaintEventArgs e)
+    static Graphics Blank(ref Bitmap? bitmap, Size size)
     {
-        base.OnPaint(e);
-        var g = e.Graphics;
-        hits.Clear();
-        if (inputImage == null)
+        if (bitmap?.Size != size)
         {
-            Label(
-                g,
-                "没有画面",
-                ClientRectangle,
-                ForeColor,
-                TextFlags | TextFormatFlags.HorizontalCenter
-            );
-            return;
+            bitmap?.Dispose();
+            bitmap = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
         }
-        bool split = ShowBones;
-        int leftWidth = InputWidth;
-        RectangleF content = InputArea;
-        var box = Fit(content, inputImage.Width, inputImage.Height);
-        bool exact = box.Width == inputImage.Width && box.Height == inputImage.Height;
-        if (exact)
-            box.Location = new(MathF.Floor(box.X), MathF.Floor(box.Y));
-        var m = Sample.Detected;
-        // After a resize the last image is scaled until the next one arrives at the new size.
-        g.InterpolationMode = exact ? InterpolationMode.NearestNeighbor : InterpolationMode.Bilinear;
-        g.CompositingMode = CompositingMode.SourceCopy;
-        g.DrawImage(inputImage, box);
-        g.CompositingMode = CompositingMode.SourceOver;
-        g.InterpolationMode = InterpolationMode.Bilinear;
-        if (!split)
-            return;
-        Label(g, "输入画面", new(8, 0, leftWidth - 12, Header), ForeColor);
+        var g = Graphics.FromImage(bitmap);
+        g.Clear(Color.Transparent);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        var save = g.Save();
-        g.SetClip(box);
-        ObservedSkeleton.Draw(g, m, box, fullBody, rawPen, rawDot);
-        if (pose?.Alignment is { } align)
-            DrawRig(g, box, p =>
-            {
-                var xy = align.Pixel(p);
-                return Pixel(box, xy.X, xy.Y, m.Width, m.Height);
-            });
-        g.Restore(save);
-        var right = new RectangleF(
-            leftWidth + Gap,
-            Header,
-            Math.Max(1, Width - leftWidth - Gap),
-            content.Height
-        );
-        g.FillRectangle(panel, right);
-        Label(
-            g,
-            $"角色    {pose?.Bones.Length ?? 0} 根驱动骨骼",
-            new(right.X + 4, 0, right.Width - 6, Header),
-            RigColor
-        );
-        if (avatar != null && pose != null)
-        {
-            // Center-crop the wide broadcast frame to make the model readable in the comparison pane.
-            float cropWidth = Math.Min(
-                avatar.Width,
-                Math.Max(avatar.Width * .6f, avatar.Height * right.Width / right.Height)
-            );
-            var src = new RectangleF((avatar.Width - cropWidth) / 2, 0, cropWidth, avatar.Height);
-            var dest = Fit(right, (int)cropWidth, avatar.Height);
-            g.DrawImage(avatar, dest, src, GraphicsUnit.Pixel);
-            save = g.Save();
-            g.SetClip(dest);
-            DrawRig(g, dest, p =>
-            {
-                var v = Vector4.Transform(new Vector4(p, 1), projection);
-                return new PointF(
-                    dest.X
-                        + ((v.X / v.W + 1) * .5f * avatar.Width - src.X) / src.Width * dest.Width,
-                    dest.Y + (.5f - v.Y / v.W * .5f) * dest.Height
-                );
-            });
-            g.Restore(save);
-        }
-        string aligned = pose?.Alignment is { } a ? $"按{a.Anchor}对齐" : "等待对齐点";
-        string caption = BoneUnderPointer()
-            ?? (
-                pose?.Bones.Length > 0
-                    ? $"{aligned}   |   指向橙色骨节查看模型骨名"
-                    : "当前帧没有可驱动的骨骼"
-            );
-        Label(g, caption, new(8, Height - Footer, Width - 12, Footer), ForeColor);
+        return g;
     }
 
-    void DrawRig(Graphics g, RectangleF bounds, Func<Vector3, PointF> map)
+    // Draws both skeletons on transparent layers, one for the picture and one for the card.
+    public (Bitmap? Input, Bitmap? Card) Marks()
+    {
+        hits.Clear();
+        var picture = Picture;
+        if (!ShowBones || picture.IsEmpty)
+            return (null, null);
+        var m = Sample.Detected;
+        using (var g = Blank(ref inputMarks, picture.Size))
+        {
+            var box = new RectangleF(PointF.Empty, picture.Size);
+            ObservedSkeleton.Draw(g, m, box, fullBody, rawPen, rawDot);
+            if (pose?.Alignment is { } align)
+                DrawRig(g, picture, p =>
+                {
+                    var xy = align.Pixel(p);
+                    return Pixel(box, xy.X, xy.Y, m.Width, m.Height);
+                });
+        }
+        var card = Card;
+        // The bone view has only just begun to open.
+        if (card.IsEmpty)
+            return (inputMarks, null);
+        using (var g = Blank(ref cardMarks, card.Size))
+            if (pose != null)
+            {
+                var crop = CardCrop(new(16, 9));
+                DrawRig(g, card, p =>
+                {
+                    var v = Vector4.Transform(new Vector4(p, 1), projection);
+                    return new PointF(
+                        ((v.X / v.W + 1) * .5f - crop.X) / crop.Width * card.Width,
+                        ((.5f - v.Y / v.W * .5f) - crop.Y) / crop.Height * card.Height
+                    );
+                });
+            }
+        return (inputMarks, cardMarks);
+    }
+
+    internal string Caption
+    {
+        get
+        {
+            if (BoneUnderPointer() is { } name)
+                return name;
+            if (pose == null || pose.Bones.Length == 0)
+                return "当前帧没有可驱动的骨骼";
+            string aligned = pose.Alignment is { } a ? $"按{a.Anchor}对齐" : "等待对齐点";
+            return $"{pose.Bones.Length} 根驱动骨骼 · {aligned}";
+        }
+    }
+
+    void DrawRig(Graphics g, Rectangle place, Func<Vector3, PointF> map)
     {
         if (pose == null)
             return;
@@ -232,9 +236,10 @@ internal sealed class TrackingPreview : Control
             if (!float.IsFinite(a.X + a.Y + b.X + b.Y))
                 continue;
             g.DrawLine(rigPen, a, b);
-            g.FillEllipse(rigDot, a.X - 2.2f, a.Y - 2.2f, 4.4f, 4.4f);
-            if (bounds.Contains(a))
-                hits.Add((a, bone.Name));
+            g.FillEllipse(rigDot, a.X - 3.2f, a.Y - 3.2f, 6.4f, 6.4f);
+            var at = new PointF(a.X + place.X, a.Y + place.Y);
+            if (place.Contains(Point.Round(at)))
+                hits.Add((at, ChineseNames.Of(bone.Name)));
         }
     }
 
@@ -243,7 +248,7 @@ internal sealed class TrackingPreview : Control
         if (pointer is not { } cursor)
             return null;
         string? closest = null;
-        float nearest = 11 * 11;
+        float nearest = Points(9) * Points(9);
         foreach (var (point, name) in hits)
         {
             float dx = cursor.X - point.X,
@@ -264,28 +269,24 @@ internal sealed class TrackingPreview : Control
         if (!ShowBones || pointer == e.Location)
             return;
         pointer = e.Location;
-        Invalidate();
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
         pointer = null;
-        if (ShowBones)
-            Invalidate();
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            inputImage?.Dispose();
-            avatar?.Dispose();
+            inputMarks?.Dispose();
+            cardMarks?.Dispose();
             rawPen.Dispose();
             rigPen.Dispose();
             rawDot.Dispose();
             rigDot.Dispose();
-            panel.Dispose();
         }
         base.Dispose(disposing);
     }
