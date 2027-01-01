@@ -17,6 +17,7 @@ internal enum SourceKind
     Camera,
 }
 
+// Path holds the file, or the device name for a camera.
 internal sealed record Source(SourceKind Kind, string Path, int CameraIndex = 0);
 
 internal sealed class MotionInput : IDisposable
@@ -50,6 +51,10 @@ internal sealed class MotionInput : IDisposable
     }
 
     string status = "等待输入";
+    string? failure;
+
+    // Why the last source ended by itself, or null while it runs or after a normal stop.
+    public string? Failure => Volatile.Read(ref failure);
     public string Status => Volatile.Read(ref status);
 
     public MotionInput(int adapter) => this.adapter = adapter;
@@ -59,6 +64,7 @@ internal sealed class MotionInput : IDisposable
         await Stop();
         var cancellation = new CancellationTokenSource();
         stop = cancellation;
+        failure = null;
         status = "正在准备 GPU 追踪…";
         work = Task.Run(() => Run(source, cancellation.Token));
     }
@@ -137,16 +143,16 @@ internal sealed class MotionInput : IDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            status = ex.GetBaseException().Message;
             frames.Publish(InputSample.Empty, null);
+            Volatile.Write(ref failure, ex.GetBaseException().Message);
         }
     }
 
     void Produce(Source source, ChannelWriter<StampedFrame> writer, CancellationToken token)
     {
+        var cap = new VideoCapture();
         try
         {
-            using var cap = new VideoCapture();
             bool camera = source.Kind == SourceKind.Camera;
             if (camera)
                 CameraDevices.Open(cap, source.CameraIndex);
@@ -162,7 +168,15 @@ internal sealed class MotionInput : IDisposable
                 {
                     frame.Dispose();
                     if (camera)
-                        throw new IOException("摄像头连接中断，可重新选择输入设备");
+                    {
+                        if (frameNo == 0)
+                            throw new IOException("摄像头没有送出画面，可能正被其他程序占用。");
+                        cap.Dispose();
+                        cap = new VideoCapture();
+                        if (!Reconnect(cap, source, token))
+                            return;
+                        continue;
+                    }
                     if (frameNo == 0)
                         throw new IOException("视频缺少可读取的帧");
                     cap.PosFrames = 0;
@@ -185,8 +199,30 @@ internal sealed class MotionInput : IDisposable
         }
         finally
         {
+            cap.Dispose();
             writer.TryComplete();
         }
+    }
+
+    // A loose cable must not end a stream. Waits for the same device, which may return at
+    // another index, until it opens or the performer stops the input.
+    bool Reconnect(VideoCapture cap, Source source, CancellationToken token)
+    {
+        status = "摄像头断开，正在重新连接…";
+        while (!token.WaitHandle.WaitOne(1000))
+        {
+            try
+            {
+                int index = Array.IndexOf(CameraDevices.Names(), source.Path);
+                if (index < 0)
+                    continue;
+                CameraDevices.Open(cap, index);
+                return true;
+            }
+            // Not ready yet, or taken by another program meanwhile. Try again.
+            catch (Exception) { }
+        }
+        return false;
     }
 
     public async Task Stop()
@@ -198,6 +234,7 @@ internal sealed class MotionInput : IDisposable
             stop.Dispose();
             stop = null;
         }
+        failure = null;
         frames.Publish(InputSample.Empty, null);
         status = "等待输入";
     }

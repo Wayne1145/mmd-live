@@ -18,6 +18,16 @@ internal sealed class StudioProfile
     public float[] Neutral { get; set; } = [];
 }
 
+// What was in use when the console closed, so the next start needs no setup.
+internal sealed record StudioSession(
+    string? Model = null,
+    string? Gpu = null,
+    int Source = 0,
+    string? Camera = null,
+    string? Video = null,
+    string? Image = null
+);
+
 internal sealed class OutputWindow : Form
 {
     public OutputWindow()
@@ -62,7 +72,8 @@ internal sealed class StudioForm : Form
         zoom = new("缩放", 50, 200, "%");
     readonly ColorWell color = new() { AccessibleName = "灯光颜色" };
     readonly PushButton startStop = new() { AccessibleName = "开始或停止输入", Capsule = true },
-        chooseFile = new() { Text = "选择…" };
+        chooseFile = new() { Text = "选择…" },
+        calibrate = new() { Text = "校准", Width = 64 };
     readonly Label modelName = TextLabel(),
         modelStats = Secondary(),
         fileName = Secondary(),
@@ -82,6 +93,9 @@ internal sealed class StudioForm : Form
     string? chosenVideo,
         chosenImage;
     bool inputActive;
+    string? savedProfile,
+        savedSession;
+    readonly System.Windows.Forms.Timer autosave = new() { Interval = 2000 };
     readonly PlaybackMetrics? metrics;
     bool rendering;
     long nextFrame;
@@ -131,7 +145,12 @@ internal sealed class StudioForm : Form
             throw new InvalidOperationException("未找到 Direct3D 硬件显卡");
         foreach (var gpu in gpus)
             adapter.Items.Add(gpu);
-        adapter.SelectedIndex = 0;
+        var session = LoadSession();
+        adapter.SelectedIndex = Math.Max(0, gpus.FindIndex(g => g.Name == session.Gpu));
+        chosenVideo = File.Exists(session.Video) ? session.Video : null;
+        chosenImage = File.Exists(session.Image) ? session.Image : null;
+        source.SelectedIndex = session.Source;
+        UpdateInputUi();
         mode.SelectedIndexChanged += (_, _) => ApplyProfile();
         zoom.ValueChanged += (_, _) => ApplyProfile();
         lightSelector.SelectedIndexChanged += (_, _) => RefreshLight();
@@ -142,6 +161,18 @@ internal sealed class StudioForm : Form
         startStop.Click += (_, _) => ToggleInput();
         chooseFile.Click += (_, _) => ChooseFile();
         adapter.SelectedIndexChanged += async (_, _) => await WithSwitch(RebuildRenderer);
+        AllowDrop = true;
+        DragEnter += (_, e) =>
+            e.Effect = Dropped(e) == null ? DragDropEffects.None : DragDropEffects.Copy;
+        DragDrop += (_, e) => Dropped(e)?.Invoke();
+        autosave.Tick += (_, _) =>
+        {
+            try
+            {
+                Save();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        };
         output.FormClosing += (_, e) =>
         {
             if (!closing)
@@ -166,9 +197,20 @@ internal sealed class StudioForm : Form
                     area.Top + 42
                 );
                 output.Show();
-                modelFile = Arg("--model") ?? Program.Demo;
-                await RebuildRenderer();
-                RefreshCameras();
+                bool resume = Arg("--model") is null && File.Exists(session.Model);
+                modelFile = Arg("--model") ?? (resume ? session.Model! : Program.Demo);
+                try
+                {
+                    await RebuildRenderer();
+                }
+                catch (Exception) when (resume)
+                {
+                    // A model that no longer loads must not keep the console from starting.
+                    modelFile = Program.Demo;
+                    await RebuildRenderer();
+                }
+                RefreshCameras(session.Camera);
+                autosave.Start();
                 if (Arg("--image") is { } photo)
                     await StartInput(new(SourceKind.Image, photo));
                 if (Arg("--video") is { } movie)
@@ -180,6 +222,7 @@ internal sealed class StudioForm : Form
         {
             closing = true;
             rendering = false;
+            autosave.Dispose();
             Application.Idle -= OnIdle;
             Save();
             input?.Dispose();
@@ -444,10 +487,11 @@ internal sealed class StudioForm : Form
 
         Group(
             "追踪",
-            new FormGroup(showBones, Row("中性姿势", false, Push("校准", Calibrate, 64))),
+            new FormGroup(showBones, Row("中性姿势", false, calibrate)),
             notice
         );
 
+        calibrate.Click += (_, _) => CalibrateSoon();
         color.Click += (_, _) => ChooseColor();
         Group(
             "灯光",
@@ -593,17 +637,30 @@ internal sealed class StudioForm : Form
                 ? "视频|*.mp4;*.mkv;*.avi;*.mov;*.webm"
                 : "图片|*.png;*.jpg;*.jpeg;*.bmp;*.webp",
         };
-        if (d.ShowDialog(this) != DialogResult.OK || input == null)
-            return;
-        if (video)
-            chosenVideo = d.FileName;
-        else
-            chosenImage = d.FileName;
-        UpdateInputUi();
         // Choosing a file means "use this now".
-        _ = WithSwitch(() =>
-            StartInput(new(video ? SourceKind.Video : SourceKind.Image, d.FileName))
-        );
+        if (d.ShowDialog(this) == DialogResult.OK)
+            _ = WithSwitch(() =>
+                StartInput(new(video ? SourceKind.Video : SourceKind.Image, d.FileName))
+            );
+    }
+
+    // What dropping a file on the window does, or null for files it cannot use.
+    Action? Dropped(DragEventArgs e)
+    {
+        if (e.Data?.GetData(DataFormats.FileDrop) is not string[] { Length: 1 } files)
+            return null;
+        string file = files[0];
+        switch (Path.GetExtension(file).ToLowerInvariant())
+        {
+            case ".pmx" or ".pmd":
+                return () => OpenModel(file);
+            case ".mp4" or ".mkv" or ".avi" or ".mov" or ".webm":
+                return () => _ = WithSwitch(() => StartInput(new(SourceKind.Video, file)));
+            case ".png" or ".jpg" or ".jpeg" or ".bmp" or ".webp":
+                return () => _ = WithSwitch(() => StartInput(new(SourceKind.Image, file)));
+            default:
+                return null;
+        }
     }
 
     async Task WithSwitch(Func<Task> action)
@@ -646,16 +703,23 @@ internal sealed class StudioForm : Form
         preview.ClearFrame();
         input = new MotionInput(gpu.Index);
         UpdatePreviewVisibility();
-        LoadModel(modelFile);
-        rendering = true;
+        await LoadModel(modelFile);
+        rendering = !closing;
     }
 
-    void LoadModel(string path)
+    async Task LoadModel(string path)
     {
-        var rig = new AvatarRig(path);
-        string hash;
-        using (var f = File.OpenRead(path))
-            hash = Convert.ToHexString(SHA256.HashData(f));
+        // Parsing and hashing a large model takes a while; the current avatar keeps moving.
+        var (rig, hash) = await Task.Run(() =>
+        {
+            var parsed = new AvatarRig(path);
+            using var f = File.OpenRead(path);
+            return (parsed, Convert.ToHexString(SHA256.HashData(f)));
+        });
+        if (closing)
+            return;
+        // Adjustments made during the load still belong to the previous model.
+        Save();
         var storage = Path.Combine(settingsPath, hash + ".json");
         var preset = File.Exists(storage)
             ? JsonSerializer.Deserialize<StudioProfile>(File.ReadAllText(storage)) ?? new()
@@ -686,13 +750,24 @@ internal sealed class StudioForm : Form
     {
         using var d = new OpenFileDialog { Filter = "MMD 模型 (*.pmx, *.pmd)|*.pmx;*.pmd" };
         if (d.ShowDialog(this) == DialogResult.OK)
-            _ = WithSwitch(() =>
-            {
-                Save();
-                LoadModel(d.FileName);
-                return Task.CompletedTask;
-            });
+            OpenModel(d.FileName);
     }
+
+    void OpenModel(string path) =>
+        _ = WithSwitch(async () =>
+        {
+            string before = modelStats.Text;
+            modelStats.Text = $"正在载入 {Path.GetFileName(path)}…";
+            try
+            {
+                await LoadModel(path);
+            }
+            catch
+            {
+                modelStats.Text = before;
+                throw;
+            }
+        });
 
     void UpdatePreviewVisibility()
     {
@@ -736,9 +811,9 @@ internal sealed class StudioForm : Form
         });
 
     // Lists camera names only. A camera is opened when the performer presses Start.
-    void RefreshCameras()
+    void RefreshCameras(string? preferred = null)
     {
-        string? previous = camera.SelectedItem as string;
+        string? previous = camera.SelectedItem as string ?? preferred;
         try
         {
             var list = CameraDevices.Names();
@@ -760,7 +835,22 @@ internal sealed class StudioForm : Form
         if (camera.Items.Count == 0)
             RefreshCameras();
         if (camera.SelectedIndex >= 0 && input != null)
-            _ = WithSwitch(() => StartInput(new(SourceKind.Camera, "", camera.SelectedIndex)));
+            _ = WithSwitch(() => StartInput(new(SourceKind.Camera, (string)camera.SelectedItem!, camera.SelectedIndex)));
+    }
+
+    // Pressing the button means looking at the screen, so leave time to turn to the camera.
+    async void CalibrateSoon()
+    {
+        calibrate.Enabled = false;
+        for (int left = 3; left > 0 && !closing; left--)
+        {
+            Notify($"请正对镜头并放松表情，{left} 秒后校准。");
+            await Task.Delay(1000);
+        }
+        if (closing)
+            return;
+        calibrate.Enabled = true;
+        Calibrate();
     }
 
     void Calibrate()
@@ -859,9 +949,41 @@ internal sealed class StudioForm : Form
     {
         if (profileFile.Length == 0)
             return;
-        string temp = profileFile + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(profile, Program.Json));
-        File.Move(temp, profileFile, true);
+        Write(profileFile, profile, ref savedProfile);
+        var session = new StudioSession(
+            modelFile,
+            (adapter.SelectedItem as GraphicsAdapter)?.Name,
+            source.SelectedIndex,
+            camera.SelectedItem as string,
+            chosenVideo,
+            chosenImage
+        );
+        Write(SessionFile, session, ref savedSession);
+    }
+
+    string SessionFile => Path.Combine(settingsPath, "session.json");
+
+    StudioSession LoadSession()
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<StudioSession>(File.ReadAllText(SessionFile)) ?? new();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return new();
+        }
+    }
+
+    // Called every few seconds, so files are only touched when something changed.
+    static void Write<T>(string file, T value, ref string? saved)
+    {
+        string text = JsonSerializer.Serialize(value, Program.Json);
+        if (file + text == saved)
+            return;
+        File.WriteAllText(file + ".tmp", text);
+        File.Move(file + ".tmp", file, true);
+        saved = file + text;
     }
 
     void SetBoneNames(string names)
@@ -936,7 +1058,12 @@ internal sealed class StudioForm : Form
         {
             lastStatus = now;
             bool live = sample.Stamp != 0;
-            trackingState.Text = inputActive || live ? input.Status : "未开始输入";
+            if (inputActive && input.Failure != null)
+            {
+                inputActive = false;
+                UpdateInputUi();
+            }
+            trackingState.Text = inputActive || live ? input.Status : input.Failure ?? "未开始输入";
             faceMark.Set(live && m.Face.Length > 0);
             bodyMark.Set(live && m.Body.Length > 0);
             leftHandMark.Set(live && m.Hands.Any(h => h.Left));

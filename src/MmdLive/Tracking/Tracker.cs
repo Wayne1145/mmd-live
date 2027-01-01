@@ -208,21 +208,19 @@ internal sealed class Tracker : IDisposable
         return (points, vis, world);
     }
 
+    Crop? DetectFace(Mat image, Crop search, float threshold)
+    {
+        var d = BlazeDetector.Find(faceDetector, image, search, true, threshold, 1).FirstOrDefault();
+        if (d is null)
+            return null;
+        var eyes = d.Marks[1] - d.Marks[0];
+        return new(d.Center, Math.Max(d.Size.X, d.Size.Y) * 1.5f, MathF.Atan2(eyes.Y, eyes.X));
+    }
+
     IEnumerable<Crop> FaceCandidates(Mat image, Crop whole, Vector3[] body, float[] visible)
     {
         if (faceRegion is Crop tracked)
             yield return tracked;
-
-        Crop? Detect(Crop search, float threshold)
-        {
-            var d = BlazeDetector
-                .Find(faceDetector, image, search, true, threshold, 1)
-                .FirstOrDefault();
-            if (d is null)
-                return null;
-            var eyes = d.Marks[1] - d.Marks[0];
-            return new(d.Center, Math.Max(d.Size.X, d.Size.Y) * 1.5f, MathF.Atan2(eyes.Y, eyes.X));
-        }
 
         // At full-body distances the global 128px detector can mistake clothing for a face.
         // Validate each proposal with the mesh before it can displace the tracked performer.
@@ -235,14 +233,16 @@ internal sealed class Tracker : IDisposable
             if (headWidth > 4)
             {
                 var nose = XY(body[PoseLandmark.Nose]);
-                if (Detect(new(nose, headWidth * 3.4f), .48f) is Crop head)
+                if (DetectFace(image, new(nose, headWidth * 3.4f), .48f) is Crop head)
                     yield return head;
                 yield return new(nose, headWidth * 2.1f);
             }
         }
-        if (Detect(whole, .55f) is Crop global)
+        if (DetectFace(image, whole, .55f) is Crop global)
             yield return global;
     }
+
+    const float ClearFace = 8;
 
     (Vector3[], float[]) GetFace(Mat image, Crop whole, Vector3[] body, float[] visible)
     {
@@ -252,6 +252,10 @@ internal sealed class Tracker : IDisposable
                 continue;
             var raw = mesh.Image(image, c, false, "Identity", "Identity_1");
             if (BlazeDetector.Sigmoid(raw[1][0]) < .55f)
+                continue;
+            // The mesh also fits covered faces. Clear faces score 14 to 26 and a covered one about
+            // 5, but so do real faces in blurred video, so ask the detector about the doubtful ones.
+            if (raw[1][0] < ClearFace && DetectFace(image, c with { Side = c.Side * 1.6f }, .5f) is null)
                 continue;
             var points = Project(raw[0], c, mesh.Size, 3, FaceLandmark.Count);
             if (
