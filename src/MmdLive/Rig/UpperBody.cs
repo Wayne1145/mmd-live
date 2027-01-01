@@ -36,6 +36,38 @@ internal sealed partial class AvatarRig
         shoulderParents = order.Where(parents.Contains).ToArray();
         remainingBones = order.Where(i => !parents.Contains(i)).ToArray();
         PrepareIdleArms();
+        wristRest.Clear();
+        for (int side = 0; side < 2; side++)
+        {
+            int middle = map.Sides[side].Finger(Digit.Middle, 0);
+            if (arms[side].Elbow >= 0 && arms[side].Wrist >= 0 && middle >= 0)
+                wristRest[arms[side].Wrist] = (
+                    Model.Bones[arms[side].Wrist].Position - Model.Bones[arms[side].Elbow].Position,
+                    Model.Bones[middle].Position - Model.Bones[arms[side].Wrist].Position
+                );
+        }
+        PrepareFace();
+    }
+
+    // Bind-pose forearm and hand directions per wrist bone, for its bending limit.
+    readonly Dictionary<int, (Vector3 Forearm, Vector3 Hand)> wristRest = [];
+
+    // A wrist bends about 80° at most. Turning about the forearm is free: that is the forearm's
+    // own twist, which this rig carries on the wrist bone.
+    static Quaternion LimitWrist(Quaternion local, Vector3 forearm, Vector3 hand)
+    {
+        const float most = 80 * MathF.PI / 180;
+        var along = Vector3.Normalize(forearm);
+        var now = Vector3.Normalize(Vector3.Transform(hand, local));
+        float bend = MathF.Acos(Math.Clamp(Vector3.Dot(along, now), -1, 1));
+        if (bend <= most)
+            return local;
+        var axis = Vector3.Cross(now, along);
+        if (axis.LengthSquared() < 1e-8f)
+            return local;
+        return Quaternion.Normalize(
+            Quaternion.CreateFromAxisAngle(Vector3.Normalize(axis), bend - most) * local
+        );
     }
 
     // Local rotations an unobserved arm relaxes to: upper arm hanging slightly out from the
@@ -227,8 +259,17 @@ internal sealed partial class AvatarRig
             var handPixel = hand != null ? XY(hand.Points[0]) : XY(m.Body[wrist]);
             var origin = side == 0 ? left : right;
             var targetXY = XY(modelCenter - origin) - (handPixel - imageCenter) * units;
-            if (hand != null && FaceTarget(m, hand, handPixel) is { } face)
-                targetXY = Vector2.Lerp(targetXY, face.Target - XY(origin), face.Weight);
+            var contact = hand == null ? null : ContactTarget(m, hand);
+            // The arm follows the hand at once; the shift onto the face settles a little later, so
+            // noise in the fingers cannot shake the whole arm.
+            float settle =
+                stepSeconds > 0 && previous != null ? 1 - MathF.Exp(-stepSeconds / ContactSeconds) : 1;
+            var wanted =
+                contact is { } face
+                    ? (face.Wrist - XY(origin) - targetXY) * face.Weight
+                    : Vector2.Zero;
+            contactShift[side] = Vector2.Lerp(contactShift[side], wanted, settle);
+            targetXY += contactShift[side];
             var upperRest = Model.Bones[arm.Elbow].Position - Model.Bones[arm.Shoulder].Position;
             var lowerRest = Model.Bones[arm.Wrist].Position - Model.Bones[arm.Elbow].Position;
             float upper = upperRest.Length(),
@@ -351,39 +392,6 @@ internal sealed partial class AvatarRig
                 trace?.Targets.Remove(arm.Elbow);
             }
         }
-    }
-
-    // Shoulder-relative placement scales the hand by shoulder width. Heads sit at different
-    // heights above the shoulders on a person and on an avatar (most of all on chibi or robot
-    // models), so a hand on the performer's chin landed on the avatar's chest. Near the face,
-    // measure the wrist from the chin in face heights and place it the same way from the
-    // avatar's head bone, scaled by the avatar's head height. Further out, blend back.
-    const float FaceNear = 1.4f,
-        FaceFar = 2.6f;
-
-    // Chin to the top of the skull is about 1.35 times chin to the forehead landmark.
-    const float SkullPerFaceHeight = 1.35f;
-
-    (Vector2 Target, float Weight)? FaceTarget(Motion m, Hand hand, Vector2 wristPixel)
-    {
-        int head = map.Head;
-        if (m.Face.Length != FaceLandmark.Count || head < 0 || hand.Points.Length != HandLandmark.Count)
-            return null;
-        float headHeight = Max.Y - Model.Bones[head].Position.Y;
-        var chin = XY(m.Face[FaceLandmark.Chin]);
-        var forehead = XY(m.Face[FaceLandmark.Forehead]);
-        float faceHeight = Vector2.Distance(chin, forehead);
-        if (headHeight <= 1e-4f || faceHeight < 8)
-            return null;
-        var handCenter = (XY(hand.Points[HandLandmark.Wrist]) + XY(hand.Points[HandLandmark.MiddleBase])) / 2;
-        float distance = Vector2.Distance(handCenter, (chin + forehead) / 2) / faceHeight;
-        float t = Math.Clamp((FaceFar - distance) / (FaceFar - FaceNear), 0, 1);
-        if (t <= 0)
-            return null;
-        float scale = headHeight / (faceHeight * SkullPerFaceHeight);
-        // Image x and y both point the opposite way to model x and y, as in the shoulder mapping.
-        var target = XY(positions[head]) - (wristPixel - chin) * scale;
-        return (target, t * t * (3 - 2 * t));
     }
 
     // Small angular changes stay quiet; clear gestures can catch up within the current observation.

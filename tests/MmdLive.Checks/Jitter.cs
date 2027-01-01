@@ -8,7 +8,8 @@ namespace MmdLive.Checks;
 
 // Measures how jumpy the live avatar is on recorded observations: a 30 fps source drawn by a
 // 60 Hz render loop, exactly as in the studio. Reports, per joint, angular travel, single-frame
-// jumps and back-and-forth reversals, plus how far the rig wrist trails the observed wrist.
+// jumps and back-and-forth reversals, how far the rig wrist sits from the observed wrist, and
+// how many milliseconds the avatar trails the performer. Camera and inference time are extra.
 internal static class Jitter
 {
     static readonly JsonSerializerOptions Json = new() { IncludeFields = true };
@@ -59,6 +60,8 @@ internal static class Jitter
             sample = 0,
             handToggles = 0;
         bool[] hadHand = new bool[2];
+        int jaw = rig.Model.Morphs.FindIndex(m => m.Name == "あ");
+        Follow[] follow = [new("左手首"), new("右手首"), new("頭の傾き"), new("頭の向き"), new("口"), new("上半身の傾き")];
         foreach (var line in File.ReadLines(observations))
         {
             var motion = JsonSerializer.Deserialize<Motion>(line, Json)!;
@@ -105,6 +108,50 @@ internal static class Jitter
                     }
                 }
                 previous = current;
+                bool fresh = now == stamp;
+                for (int side = 0; side < 2; side++)
+                {
+                    var hand = motion.Hands.FirstOrDefault(h => h.Left == (side == 0));
+                    int bone = joints[side == 0 ? 4 : 7];
+                    var at = Vector3.Transform(rig.Model.Bones[bone].Position, rig.Skin[bone]);
+                    follow[side].Add(
+                        fresh,
+                        hand == null ? null : new(-hand.Points[0].X, -hand.Points[0].Y),
+                        new(at.X, at.Y)
+                    );
+                }
+                var face = motion.Face;
+                Vector3? eyes = face.Length == 478 ? face[263] - face[33] : null;
+                var across = Vector3.Transform(Vector3.UnitX, current[1]);
+                follow[2].Add(
+                    fresh,
+                    eyes is { } r ? new(MathF.Atan2(r.Y, r.X), 0) : null,
+                    new(MathF.Atan2(across.Y, across.X), 0)
+                );
+                follow[3].Add(
+                    fresh,
+                    eyes is { } y ? new(MathF.Atan2(-y.Z, y.X), 0) : null,
+                    new(MathF.Atan2(across.Z, across.X), 0)
+                );
+                follow[4].Add(
+                    fresh,
+                    motion.Expressions.Length == 52 ? new(motion.Expressions[25], 0) : null,
+                    new(jaw < 0 ? 0 : rig.EffectiveWeights[jaw], 0)
+                );
+                var torso = Vector3.Transform(Vector3.UnitX, current[0]);
+                follow[5].Add(
+                    fresh,
+                    motion.Sees(11) && motion.Sees(12)
+                        ? new(
+                            MathF.Atan2(
+                                motion.Body[11].Y - motion.Body[12].Y,
+                                motion.Body[11].X - motion.Body[12].X
+                            ),
+                            0
+                        )
+                        : null,
+                    new(MathF.Atan2(torso.Y, torso.X), 0)
+                );
                 if (renderer != null)
                 {
                     renderer.Render();
@@ -149,6 +196,56 @@ internal static class Jitter
             Console.WriteLine(
                 $"wrist error vs observed hand: median {wristError[wristError.Count / 2]:0.00}% p90 {wristError[(int)(wristError.Count * .9)]:0.00}% of frame width"
             );
+        }
+        Console.WriteLine("lag " + string.Join("  ", follow.Select(f => f.Report())));
+    }
+
+    // Lag of the avatar behind one observed signal, from the peak of their velocity correlation.
+    sealed class Follow(string name)
+    {
+        readonly List<Vector2?> seen = [];
+        readonly List<Vector2> shown = [];
+
+        public void Add(bool fresh, Vector2? observed, Vector2 avatar)
+        {
+            // Render frames between samples are filled in later, halfway to the next sample.
+            seen.Add(fresh ? observed : null);
+            shown.Add(avatar);
+        }
+
+        public string Report()
+        {
+            for (int i = 1; i + 1 < seen.Count; i += 2)
+                seen[i] = seen[i - 1] is { } a && seen[i + 1] is { } b ? (a + b) / 2 : null;
+            const int longest = 30;
+            var score = new double[longest + 1];
+            for (int lag = 0; lag <= longest; lag++)
+            {
+                double cross = 0,
+                    left = 0,
+                    right = 0;
+                for (int i = 2; i + lag + 2 < seen.Count; i++)
+                {
+                    // Skip spans where the signal was lost: reacquisition is not following.
+                    if (seen[i - 2] is not { } a || seen[i + 2] is not { } b || seen[i] is null)
+                        continue;
+                    var v = b - a;
+                    var w = shown[i + lag + 2] - shown[i + lag - 2];
+                    cross += Vector2.Dot(v, w);
+                    left += v.LengthSquared();
+                    right += w.LengthSquared();
+                }
+                score[lag] = left > 0 && right > 0 ? cross / Math.Sqrt(left * right) : 0;
+            }
+            int best = Array.IndexOf(score, score.Max());
+            double peak = best;
+            if (best > 0 && best < longest)
+            {
+                double curve = score[best - 1] - 2 * score[best] + score[best + 1];
+                if (curve < 0)
+                    peak += .5 * (score[best - 1] - score[best + 1]) / curve;
+            }
+            return $"{name} {peak * 1000 / 60:0} ms (r {score[best]:0.00})";
         }
     }
 }

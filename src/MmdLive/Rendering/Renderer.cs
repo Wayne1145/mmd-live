@@ -158,6 +158,9 @@ internal sealed unsafe partial class Renderer : IDisposable
                 AlphaMode = AlphaMode.Ignore,
             };
             chain = Own(factory.CreateSwapChainForHwnd(device, window, d));
+            // DXGI queues up to three frames by default, which shows a pose up to 50 ms late.
+            using (var dxgi = device.QueryInterface<IDXGIDevice1>())
+                dxgi.SetMaximumFrameLatency(1);
             factory.MakeWindowAssociation(window, WindowAssociationFlags.IgnoreAltEnter);
             target = Own(chain.GetBuffer<ID3D11Texture2D>(0));
         }

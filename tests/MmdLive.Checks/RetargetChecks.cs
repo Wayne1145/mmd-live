@@ -121,6 +121,10 @@ internal static class RetargetChecks
         var reverse = (Vector3[])palm.Clone();
         (reverse[5], reverse[17]) = (reverse[17], reverse[5]);
         var turned = WithPalm(reverse);
+        var kept = Rotation();
+        for (int i = 0; i < 5; i++)
+            rig.ApplySample(Frame(turned), false, stamp);
+        Check(Angle(kept, Rotation()) < 2, "a palm that flips within one sample is a misdetection");
         var reacquired = Frame(turned);
         var before = Rotation();
         rig.ApplySample(reacquired, false, stamp);

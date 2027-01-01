@@ -355,6 +355,8 @@ internal sealed partial class AvatarRig
             target = Quaternion.Inverse(parentQ) * orientation * target;
         if (orientations.TryGetValue(i, out var worldOrientation))
             target = Quaternion.Inverse(parentQ) * worldOrientation * target;
+        if (wristRest.TryGetValue(i, out var wrist))
+            target = LimitWrist(target, wrist.Forearm, wrist.Hand);
         if (absolute.TryGetValue(i, out var aim))
             target =
                 stepSeconds > 0 && upperLimb[i]
@@ -387,9 +389,10 @@ internal sealed partial class AvatarRig
             );
         bool measured = (upperLimb[i] && absolute.ContainsKey(i)) || orientations.ContainsKey(i);
         // Work in camera coordinates for a measured limb. Its parent's turn must not add a
-        // second rotation to the wrist's own turn allowance during reacquisition.
+        // second rotation to the wrist's own turn allowance during reacquisition. The head is
+        // measured in camera coordinates too, so torso movement must not shake it.
         var from =
-            stepSeconds > 0 && measured
+            stepSeconds > 0 && (measured || (i == head && headInCamera != null))
                 ? Quaternion.Normalize(Quaternion.Inverse(parentQ) * global[i])
                 : rotations[i];
         float amount = measured ? Response(from, target, smoothing) : smoothing;
