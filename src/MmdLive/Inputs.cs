@@ -8,6 +8,8 @@ namespace MmdLive;
 
 internal sealed record StampedFrame(Mat Image, long Stamp);
 
+internal sealed record PreviewArea(System.Drawing.Size Size);
+
 internal enum SourceKind
 {
     Image,
@@ -26,7 +28,8 @@ internal sealed class MotionInput : IDisposable
     CancellationTokenSource? stop;
     Task work = Task.CompletedTask;
     readonly PreviewMailbox frames = new();
-    public volatile bool PreviewVisible;
+    // Where the preview draws the input, or null while it is hidden and no image is needed.
+    public volatile PreviewArea? PreviewArea;
     public Motion Latest
     {
         get
@@ -76,7 +79,10 @@ internal sealed class MotionInput : IDisposable
                 long stamp = Stopwatch.GetTimestamp();
                 var detected = tracker.Track(image);
                 token.ThrowIfCancellationRequested();
-                frames.Publish(new(detected, stamp, Still: true), PreviewMailbox.Downsample(image));
+                frames.Publish(
+                    new(detected, stamp, Still: true),
+                    PreviewMailbox.FitTo(image, PreviewArea?.Size ?? new(image.Width, image.Height))
+                );
                 status = $"图片   {image.Width} × {image.Height}";
                 return;
             }
@@ -100,12 +106,23 @@ internal sealed class MotionInput : IDisposable
                 {
                     using (frame.Image)
                     {
-                        var detected = tracker.Track(frame.Image);
+                        // Scale the preview beside the tracker so the pose does not wait for it.
+                        Task<Bitmap>? image = PreviewArea is { } area
+                            ? Task.Run(() => PreviewMailbox.FitTo(frame.Image, area.Size))
+                            : null;
+                        Motion detected;
+                        try
+                        {
+                            detected = tracker.Track(frame.Image);
+                        }
+                        finally
+                        {
+                            // The task reads frame.Image, which is disposed below.
+                            if (image != null)
+                                await image;
+                        }
+                        frames.Publish(new(detected, frame.Stamp), image?.Result);
                         token.ThrowIfCancellationRequested();
-                        frames.Publish(
-                            new(detected, frame.Stamp),
-                            PreviewVisible ? PreviewMailbox.Downsample(frame.Image) : null
-                        );
                     }
                 }
             }

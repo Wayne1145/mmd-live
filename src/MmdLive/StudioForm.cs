@@ -37,62 +37,47 @@ internal sealed class StudioForm : Form
 {
     readonly OutputWindow output = new();
     readonly TrackingPreview preview = new();
-    readonly CheckBox showBones = new()
-    {
-        Text = "显示骨骼",
-        AutoSize = true,
-        Margin = new Padding(0, 7, 12, 0),
-    };
+    readonly Switch showBones = new() { Text = "显示骨骼" };
     readonly TextBox boneNames = new()
     {
-        Dock = DockStyle.Bottom,
-        Height = 46,
+        Dock = DockStyle.Fill,
         Multiline = true,
         ReadOnly = true,
         Visible = false,
         ScrollBars = ScrollBars.Vertical,
         AccessibleName = "本帧驱动骨名",
-        BackColor = Color.White,
-        BorderStyle = BorderStyle.FixedSingle,
+        BorderStyle = BorderStyle.None,
     };
     string displayedNames = "";
     long lastPreview;
     bool previewDirty = true;
-    readonly ComboBox adapter = Choice(),
-        camera = Choice();
-    readonly Segmented source = new("摄像头", "视频文件", "图片"),
+    readonly PopUpButton adapter = new(),
+        camera = new();
+    readonly Segmented source = new("摄像头", "视频", "图片"),
         mode = new("半身", "全身"),
         lightSelector = new("主光", "补光", "轮廓光");
     readonly Slider azimuth = new("水平方位", -180, 180, "°"),
         elevation = new("仰角", -90, 90, "°"),
         power = new("强度", 0, 250, "%"),
         zoom = new("缩放", 50, 200, "%");
-    readonly Button color = ButtonFor("光色"),
-        startStop = new()
-        {
-            Height = 44,
-            Dock = DockStyle.Top,
-            FlatStyle = FlatStyle.Flat,
-            Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold),
-            ForeColor = Color.White,
-            Cursor = Cursors.Hand,
-            AccessibleName = "开始或停止输入",
-            Margin = new Padding(0, 4, 0, 4),
-        },
-        chooseFile = ButtonFor("选择文件…");
-    readonly Label modelName = ValueLabel(),
-        modelStats = Hint(""),
-        fileName = Hint("尚未选择文件"),
-        noCamera = Hint(""),
-        trackingState = ValueLabel(),
-        trackingDetails = ValueLabel(),
-        notice = Hint("");
-    readonly StatusChip faceChip = new("脸"),
-        bodyChip = new("身体"),
-        leftHandChip = new("左手"),
-        rightHandChip = new("右手");
-    readonly Panel cameraRow = new() { Height = 36, Margin = new Padding(0, 0, 0, 4) },
-        fileRow = new() { Height = 36, Margin = new Padding(0, 0, 0, 4), Visible = false };
+    readonly ColorWell color = new() { AccessibleName = "灯光颜色" };
+    readonly PushButton startStop = new() { AccessibleName = "开始或停止输入", Capsule = true },
+        chooseFile = new() { Text = "选择…" };
+    readonly Label modelName = TextLabel(),
+        modelStats = Secondary(),
+        fileName = Secondary(),
+        noCamera = Footer(""),
+        trackingState = TextLabel("未开始输入"),
+        trackingDetails = Secondary(IdleHint),
+        notice = Footer(CalibrationHint);
+    const string IdleHint = "在右侧选择输入源，然后点按“开始”。";
+    const string CalibrationHint = "正对镜头、表情放松时校准，作为角色的默认表情和姿势。";
+    readonly TrackingMark faceMark = new("脸"),
+        bodyMark = new("身体"),
+        leftHandMark = new("左手"),
+        rightHandMark = new("右手");
+    Control cameraRow = null!,
+        fileRow = null!;
     readonly ToolTip tips = new() { InitialDelay = 300, AutoPopDelay = 12000 };
     string? chosenVideo,
         chosenImage;
@@ -132,13 +117,13 @@ internal sealed class StudioForm : Form
                 "profiles"
             );
         Directory.CreateDirectory(settingsPath);
+        // System-drawn parts follow the same appearance; must precede the first window handle.
+        Application.SetColorMode(SystemColorMode.System);
         Text = "MMD Live · 控制台";
         ClientSize = new Size(1180, 740);
         MinimumSize = new Size(960, 620);
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Microsoft YaHei UI", 9f);
-        BackColor = Theme.Surface;
-        ForeColor = Theme.Ink;
+        Font = Theme.Body();
         BuildLayout();
         Load += (_, _) => ScaleForDpi(this);
         var gpus = GraphicsAdapter.List();
@@ -148,28 +133,14 @@ internal sealed class StudioForm : Form
             adapter.Items.Add(gpu);
         adapter.SelectedIndex = 0;
         mode.SelectedIndexChanged += (_, _) => ApplyProfile();
-        zoom.Bar.ValueChanged += (_, _) => ApplyProfile();
+        zoom.ValueChanged += (_, _) => ApplyProfile();
         lightSelector.SelectedIndexChanged += (_, _) => RefreshLight();
-        azimuth.Bar.ValueChanged += (_, _) => ChangeLight();
-        elevation.Bar.ValueChanged += (_, _) => ChangeLight();
-        power.Bar.ValueChanged += (_, _) => ChangeLight();
+        azimuth.ValueChanged += (_, _) => ChangeLight();
+        elevation.ValueChanged += (_, _) => ChangeLight();
+        power.ValueChanged += (_, _) => ChangeLight();
         source.SelectedIndexChanged += (_, _) => UpdateInputUi();
         startStop.Click += (_, _) => ToggleInput();
         chooseFile.Click += (_, _) => ChooseFile();
-        color.Click += (_, _) =>
-        {
-            using var picker = new ColorDialog
-            {
-                Color = Color.FromArgb(CurrentLight().Rgb | unchecked((int)0xff000000)),
-                FullOpen = true,
-            };
-            if (picker.ShowDialog(this) == DialogResult.OK)
-            {
-                SetLight(CurrentLight() with { Rgb = picker.Color.ToArgb() & 0xffffff });
-                RefreshLight();
-                ApplyProfile();
-            }
-        };
         adapter.SelectedIndexChanged += async (_, _) => await WithSwitch(RebuildRenderer);
         output.FormClosing += (_, e) =>
         {
@@ -217,7 +188,7 @@ internal sealed class StudioForm : Form
         };
     }
 
-    const int SidebarWidth = 300;
+    const int InspectorWidth = 332;
 
     // Fonts follow the monitor DPI but code-built layouts do not auto-scale here, so fixed
     // sizes (written for 96 DPI) clipped their text at 150-200%. Scale them once on load.
@@ -228,346 +199,350 @@ internal sealed class StudioForm : Form
             root.Scale(new SizeF(factor, factor));
     }
 
-    static ComboBox Choice() =>
-        new()
+    static Label TextLabel(string text = "")
+    {
+        var label = new Label
         {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            Dock = DockStyle.Fill,
-            FlatStyle = FlatStyle.System,
-        };
-
-    static Label ValueLabel() =>
-        new()
-        {
+            Text = text,
             AutoEllipsis = true,
             TextAlign = ContentAlignment.MiddleLeft,
-            Height = 25,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            Margin = Padding.Empty,
+            Height = 20,
         };
+        Theme.Bind(label, () => label.ForeColor = Theme.Label);
+        return label;
+    }
 
-    static Label Hint(string text) =>
-        new()
-        {
-            Text = text,
-            ForeColor = Theme.Muted,
-            AutoSize = true,
-            MaximumSize = new Size(SidebarWidth, 0),
-            Margin = new Padding(0, 0, 0, 6),
-        };
-
-    static Button ButtonFor(string text)
+    static Label Secondary(string text = "")
     {
-        var b = new Button
+        var label = TextLabel(text);
+        Theme.Bind(label, () => label.ForeColor = Theme.Secondary);
+        return label;
+    }
+
+    // Explanation under a group, in the subheadline style.
+    static Label Footer(string text)
+    {
+        var label = new Label
         {
             Text = text,
-            Height = 32,
-            Margin = new Padding(0, 0, 6, 0),
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Theme.Panel,
-            Cursor = Cursors.Hand,
+            AutoSize = true,
+            Font = Theme.Subheadline(),
+            MaximumSize = new Size(InspectorWidth - 52, 0),
+            Margin = new Padding(12, 0, 0, 0),
         };
-        b.FlatAppearance.BorderColor = Theme.Border;
+        Theme.Bind(label, () => label.ForeColor = Theme.Secondary);
+        return label;
+    }
+
+    static PushButton Push(string text, Action action, int width)
+    {
+        var b = new PushButton { Text = text, Width = width };
+        b.Click += (_, _) => action();
         return b;
     }
 
-    // Buttons share the sidebar width equally, one row high.
-    static TableLayoutPanel ButtonRow(params Button[] buttons)
+    // A form row: title leading, controls trailing at their own width, or filling the row.
+    static TableLayoutPanel Row(string? title, bool fill, params Control[] controls)
     {
         var row = new TableLayoutPanel
         {
-            ColumnCount = Math.Max(2, buttons.Length),
+            ColumnCount = controls.Length + 1,
             RowCount = 1,
-            Height = 34,
-            Margin = new Padding(0, 0, 0, 6),
+            Height = 40,
+            Margin = Padding.Empty,
         };
         row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        for (int i = 0; i < row.ColumnCount; i++)
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / row.ColumnCount));
-        for (int i = 0; i < buttons.Length; i++)
-        {
-            buttons[i].Dock = DockStyle.Fill;
-            buttons[i].Margin = new Padding(i == 0 ? 0 : 3, 0, i == buttons.Length - 1 ? 0 : 3, 0);
-            row.Controls.Add(buttons[i], i, 0);
-        }
-        return row;
-    }
-
-    Button Action(string text, Action action, string? tip = null)
-    {
-        var b = ButtonFor(text);
-        b.Click += (_, _) => action();
-        if (tip != null)
-            tips.SetToolTip(b, tip);
-        return b;
-    }
-
-    // A titled group in the sidebar. Children stretch to the sidebar width.
-    static Control Section(string title, params Control[] rows)
-    {
-        var box = new TableLayoutPanel
-        {
-            ColumnCount = 1,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Margin = new Padding(0, 0, 0, 10),
-            Padding = new Padding(0, 0, 0, 10),
-        };
-        box.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, SidebarWidth));
-        box.Controls.Add(
-            new Label
-            {
-                Text = title,
-                AutoSize = true,
-                Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold),
-                ForeColor = Theme.Accent,
-                Margin = new Padding(0, 6, 0, 8),
-            }
+        row.ColumnStyles.Add(
+            title == null ? new ColumnStyle(SizeType.Absolute, 0)
+            : fill ? new ColumnStyle(SizeType.Absolute, 52)
+            : new ColumnStyle(SizeType.Percent, 100)
         );
-        foreach (var row in rows)
+        row.Controls.Add(title == null ? new Panel { Visible = false } : TextLabel(title), 0, 0);
+        for (int i = 0; i < controls.Length; i++)
         {
-            if (row is not Label)
-                row.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            box.Controls.Add(row);
+            bool wide = fill && i == 0;
+            row.ColumnStyles.Add(
+                wide ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize)
+            );
+            controls[i].Anchor = wide ? AnchorStyles.Left | AnchorStyles.Right : AnchorStyles.Right;
+            controls[i].Margin = new Padding(i == 0 ? 0 : 8, 0, 0, 0);
+            row.Controls.Add(controls[i], i + 1, 0);
         }
-        // A hairline under each group.
-        box.Paint += (_, e) =>
-        {
-            using var pen = new Pen(Theme.Border);
-            e.Graphics.DrawLine(pen, 0, box.Height - 1, box.Width, box.Height - 1);
-        };
-        return box;
-    }
-
-    static Control Labeled(string label, Control value)
-    {
-        var row = new TableLayoutPanel
-        {
-            ColumnCount = 2,
-            RowCount = 1,
-            Height = 34,
-            Margin = new Padding(0, 0, 0, 4),
-        };
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64));
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        row.Controls.Add(
-            new Label
-            {
-                Text = label,
-                AutoSize = true,
-                Anchor = AnchorStyles.Left,
-            },
-            0,
-            0
-        );
-        value.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        row.Controls.Add(value, 1, 0);
         return row;
     }
 
     void BuildLayout()
     {
+        Theme.Bind(
+            this,
+            () =>
+            {
+                BackColor = Theme.Window;
+                ForeColor = Theme.Label;
+            }
+        );
         var root = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
             RowCount = 1,
         };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, SidebarWidth + 44));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, InspectorWidth));
         Controls.Add(root);
 
-        // Sidebar: everything the performer sets up, top to bottom in the order it is needed.
-        var sidebar = new FlowLayoutPanel
+        // Content: a toolbar with the state and the one primary action, then the picture.
+        var content = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
-            AutoScroll = true,
-            BackColor = Theme.Panel,
-            Padding = new Padding(18, 10, 8, 12),
+            ColumnCount = 1,
+            RowCount = 3,
             Margin = Padding.Empty,
         };
-        root.Controls.Add(sidebar, 0, 0);
-        sidebar.Controls.Add(
-            new Label
+        content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        content.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
+        content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.Controls.Add(content, 0, 0);
+
+        var toolbar = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 1,
+            Margin = Padding.Empty,
+            Padding = new Padding(16, 0, 16, 0),
+        };
+        toolbar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var titles = new TableLayoutPanel
+        {
+            ColumnCount = 1,
+            RowCount = 2,
+            Height = 42,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            Margin = Padding.Empty,
+        };
+        titles.RowStyles.Add(new RowStyle(SizeType.Percent, 56));
+        titles.RowStyles.Add(new RowStyle(SizeType.Percent, 44));
+        trackingState.Font = Theme.Headline();
+        trackingDetails.Font = Theme.Subheadline();
+        trackingState.Dock = trackingDetails.Dock = DockStyle.Fill;
+        titles.Controls.Add(trackingState, 0, 0);
+        titles.Controls.Add(trackingDetails, 0, 1);
+        var marks = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            WrapContents = false,
+            Anchor = AnchorStyles.Right,
+            Margin = new Padding(8, 0, 6, 0),
+        };
+        marks.Controls.AddRange([faceMark, bodyMark, leftHandMark, rightHandMark]);
+        startStop.Size = new Size(92, 34);
+        startStop.Font = Theme.Headline();
+        startStop.Anchor = AnchorStyles.Right;
+        startStop.Margin = Padding.Empty;
+        toolbar.Controls.Add(titles, 0, 0);
+        toolbar.Controls.Add(marks, 1, 0);
+        toolbar.Controls.Add(startStop, 2, 0);
+        content.Controls.Add(toolbar, 0, 0);
+
+        preview.Margin = Padding.Empty;
+        content.Controls.Add(preview, 0, 1);
+        boneNames.Margin = new Padding(16, 8, 16, 8);
+        // Three whole lines, in the 96-DPI pixels that ScaleForDpi expects.
+        boneNames.Height = (int)MathF.Ceiling(3 * Font.GetHeight(96)) + 2;
+        Theme.Bind(
+            boneNames,
+            () =>
             {
-                Text = "MMD Live",
-                AutoSize = true,
-                Font = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold),
-                Margin = new Padding(0, 2, 0, 8),
+                boneNames.BackColor = Theme.Window;
+                boneNames.ForeColor = Theme.Secondary;
             }
         );
+        content.Controls.Add(boneNames, 0, 2);
 
-        var refresh = Action("刷新", RefreshCameras, "重新读取已连接的摄像头");
-        refresh.Dock = DockStyle.Right;
-        camera.Dock = DockStyle.Fill;
-        cameraRow.Controls.Add(camera);
-        cameraRow.Controls.Add(refresh);
-        chooseFile.Dock = DockStyle.Right;
-        fileName.Dock = DockStyle.Fill;
-        fileName.AutoSize = false;
-        fileName.AutoEllipsis = true;
-        fileName.TextAlign = ContentAlignment.MiddleLeft;
-        fileRow.Controls.Add(fileName);
-        fileRow.Controls.Add(chooseFile);
-        tips.SetToolTip(startStop, "开始或停止当前输入源");
-        sidebar.Controls.Add(Section("输入源", source, cameraRow, noCamera, fileRow, startStop));
+        // Inspector: settings of the picture, beside it and edge to edge, most needed first.
+        var inspector = new ScrollColumn(new Padding(16, 14, 0, 16))
+        {
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty,
+        };
+        root.Controls.Add(inspector, 1, 0);
+        void Group(string title, FormGroup group, params Label[] footers)
+        {
+            var heading = new Label
+            {
+                Text = title,
+                Font = Theme.Headline(),
+                AutoSize = true,
+                Margin = new Padding(12, inspector.Rows.Count == 0 ? 0 : 16, 0, 6),
+            };
+            group.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, InspectorWidth - 56));
+            inspector.Rows.Add(heading);
+            inspector.Rows.Add(group);
+            inspector.Rows.AddRange(footers);
+        }
 
-        modelName.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
-        modelName.Height = 26;
-        sidebar.Controls.Add(
-            Section(
-                "角色",
-                modelName,
-                modelStats,
-                ButtonRow(
-                    Action("打开模型…", OpenModel, "载入 .pmx 或 .pmd 角色"),
-                    Action("绑定设置…", EditMapping, "骨骼或表情名不标准时，手动指定对应名称")
-                )
-            )
-        );
+        var refresh = new PushButton
+        {
+            Symbol = "\uE72C",
+            Width = 28,
+            AccessibleName = "刷新摄像头列表",
+        };
+        refresh.Click += (_, _) => RefreshCameras();
+        tips.SetToolTip(refresh, "刷新摄像头列表");
+        cameraRow = Row("设备", true, camera, refresh);
+        fileRow = Row("文件", true, fileName, chooseFile);
+        chooseFile.Width = 68;
+        Group("输入源", new FormGroup(Row(null, true, source), cameraRow, fileRow), noCamera);
 
-        sidebar.Controls.Add(
-            Section(
-                "画面",
-                mode,
+        modelName.Font = Theme.Title();
+        modelStats.Font = Theme.Subheadline();
+        modelName.Height = 24;
+        modelStats.Height = 18;
+        var model = new TableLayoutPanel
+        {
+            ColumnCount = 1,
+            RowCount = 2,
+            Height = 62,
+            Padding = new Padding(0, 9, 0, 0),
+            Margin = Padding.Empty,
+        };
+        model.Controls.Add(modelName, 0, 0);
+        model.Controls.Add(modelStats, 0, 1);
+        var open = Push("打开模型…", OpenModel, 100);
+        var bind = Push("绑定设置…", EditMapping, 100);
+        Group("角色", new FormGroup(model, Halves(open, bind)));
+
+        Group(
+            "画面",
+            new FormGroup(
+                Row("构图", true, mode),
                 zoom,
-                ButtonRow(
-                    Action(
-                        "显示输出窗口",
+                Row(
+                    "OBS 输出",
+                    false,
+                    Push(
+                        "显示窗口",
                         () =>
                         {
                             output.Show();
                             output.Activate();
-                        }
+                        },
+                        84
                     )
-                ),
-                Hint("OBS：游戏捕获 → 捕获特定窗口 → 「MMD Live — OBS Output」，勾选「允许透明」")
-            )
+                )
+            ),
+            Footer("在 OBS 添加“游戏捕获”，选择窗口“MMD Live — OBS Output”，并勾选“允许透明”。")
         );
 
-        sidebar.Controls.Add(
-            Section(
-                "追踪",
-                ButtonRow(Action("校准中性姿势", Calibrate)),
-                Hint("正对镜头、表情放松时点击，角色会以此为默认表情和姿势。"),
-                notice
-            )
+        Group(
+            "追踪",
+            new FormGroup(showBones, Row("中性姿势", false, Push("校准", Calibrate, 64))),
+            notice
         );
 
-        color.TextAlign = ContentAlignment.MiddleCenter;
-        sidebar.Controls.Add(
-            Section(
-                "灯光",
-                lightSelector,
+        color.Click += (_, _) => ChooseColor();
+        Group(
+            "灯光",
+            new FormGroup(
+                Row(null, true, lightSelector),
                 azimuth,
                 elevation,
                 power,
-                Labeled("光色", color),
-                ButtonRow(
-                    Action(
-                        "恢复默认灯光",
+                Row("颜色", false, color),
+                Row(
+                    "全部灯光",
+                    false,
+                    Push(
+                        "恢复默认",
                         () =>
                         {
                             profile.Lights = new();
                             RefreshLight();
                             ApplyProfile();
-                        }
+                        },
+                        84
                     )
                 )
             )
         );
-
-        sidebar.Controls.Add(Section("高级", Labeled("显卡", adapter)));
-        notice.Visible = false;
-        // Scaling and focus can leave the sidebar scrolled; always open at the input section.
-        Shown += (_, _) => sidebar.AutoScrollPosition = Point.Empty;
-
-        // Stage: tracking status on top, the live preview below.
-        var stage = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 2,
-            Padding = new Padding(14, 10, 16, 14),
-            Margin = Padding.Empty,
-        };
-        stage.RowStyles.Add(new RowStyle(SizeType.Absolute, 70));
-        stage.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.Controls.Add(stage, 1, 0);
-
-        var status = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 2,
-            Margin = Padding.Empty,
-        };
-        var chips = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            WrapContents = false,
-            Margin = Padding.Empty,
-        };
-        chips.Controls.AddRange([faceChip, bodyChip, leftHandChip, rightHandChip]);
-        trackingDetails.AutoSize = true;
-        trackingDetails.ForeColor = Theme.Muted;
-        trackingDetails.Margin = new Padding(6, 6, 0, 0);
-        chips.Controls.Add(trackingDetails);
-        trackingState.Dock = DockStyle.Fill;
-        trackingState.Font = new Font("Microsoft YaHei UI", 10f);
-        status.Controls.Add(trackingState, 0, 0);
-        status.Controls.Add(chips, 0, 1);
-        stage.Controls.Add(status, 0, 0);
-
-        var previewHost = new Panel
-        {
-            Dock = DockStyle.Fill,
-            BackColor = Theme.Panel,
-            Margin = Padding.Empty,
-            Padding = new Padding(1),
-        };
-        var previewBar = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            Height = 36,
-            Padding = new Padding(10, 2, 6, 0),
-            WrapContents = false,
-            BackColor = Theme.Panel,
-        };
-        previewBar.Controls.Add(showBones);
-        tips.SetToolTip(showBones, "对照真人关键点和角色骨骼，排查动作不对的部位");
-        foreach (
-            var (text, ink) in new[]
-            {
-                ("青色 · 真人追踪", Color.FromArgb(0, 104, 96)),
-                ("橙色 · 模型驱动", Color.FromArgb(145, 77, 2)),
-            }
-        )
-            previewBar.Controls.Add(
-                new Label
-                {
-                    Text = text,
-                    ForeColor = ink,
-                    AutoSize = true,
-                    Margin = new Padding(4, 8, 8, 0),
-                }
-            );
-        previewHost.Controls.Add(preview);
-        previewHost.Controls.Add(boneNames);
-        previewHost.Controls.Add(previewBar);
-        stage.Controls.Add(previewHost, 0, 1);
+        Group("高级", new FormGroup(Row("显卡", true, adapter)));
+        // Scrolling ignores the bottom padding of the column.
+        inspector.Rows.Add(new Panel { Height = 16, Width = 1, Margin = Padding.Empty });
+        Shown += (_, _) => inspector.ToTop();
 
         showBones.CheckedChanged += (_, _) =>
         {
             preview.ShowBones = showBones.Checked;
             boneNames.Visible = showBones.Checked;
             SetBoneNames("");
+            UpdatePreviewVisibility();
             previewDirty = true;
             if (!loading)
                 profile.ShowBones = showBones.Checked;
         };
         Resize += (_, _) => UpdatePreviewVisibility();
+        preview.Resize += (_, _) => UpdatePreviewVisibility();
         UpdateInputUi();
+    }
+
+    static TableLayoutPanel Halves(Control left, Control right)
+    {
+        var row = new TableLayoutPanel
+        {
+            ColumnCount = 2,
+            RowCount = 1,
+            Height = 44,
+            Margin = Padding.Empty,
+        };
+        row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        left.Anchor = right.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        left.Margin = new Padding(0, 0, 4, 0);
+        right.Margin = new Padding(4, 0, 0, 0);
+        row.Controls.Add(left, 0, 0);
+        row.Controls.Add(right, 1, 0);
+        return row;
+    }
+
+    // The appearance follows the system, also while the window is open.
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Theme.TitleBar(this);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        const int settingChange = 0x1A;
+        if (m.Msg == settingChange && Theme.Refresh())
+        {
+            Theme.TitleBar(this);
+            Invalidate(true);
+        }
+    }
+
+    void ChooseColor()
+    {
+        using var picker = new ColorDialog
+        {
+            Color = Color.FromArgb(CurrentLight().Rgb | unchecked((int)0xff000000)),
+            FullOpen = true,
+        };
+        if (picker.ShowDialog(this) != DialogResult.OK)
+            return;
+        SetLight(CurrentLight() with { Rgb = picker.Color.ToArgb() & 0xffffff });
+        RefreshLight();
+        ApplyProfile();
     }
 
     // Input source workflow: pick a source, then one button starts or stops it.
@@ -580,9 +555,9 @@ internal sealed class StudioForm : Form
         var path = source.SelectedIndex == 1 ? chosenVideo : chosenImage;
         fileName.Text = path is null ? "尚未选择文件" : Path.GetFileName(path);
         tips.SetToolTip(fileName, path ?? "");
-        startStop.Text = inputActive ? "■  停止" : "▶  开始";
-        startStop.BackColor = inputActive ? Theme.Danger : Theme.Accent;
-        startStop.FlatAppearance.BorderSize = 0;
+        // Starting is the one prominent action. Stopping loses nothing, so it is a plain button.
+        startStop.Text = inputActive ? "停止" : "开始";
+        startStop.Prominent = !inputActive;
     }
 
     void ToggleInput()
@@ -722,7 +697,8 @@ internal sealed class StudioForm : Form
     void UpdatePreviewVisibility()
     {
         if (input != null)
-            input.PreviewVisible = WindowState != FormWindowState.Minimized;
+            input.PreviewArea =
+                WindowState == FormWindowState.Minimized ? null : new(preview.InputSize);
         previewDirty = true;
     }
 
@@ -794,21 +770,16 @@ internal sealed class StudioForm : Form
         rig.ResetPoseOrigin();
         if (input.Latest.Expressions.Length != 52)
         {
-            Notify("校准需要先开始输入，并让脸完整出现在画面中。", Theme.Warning);
+            Notify("没有看到完整的脸。先开始输入，正对镜头后再校准。");
             return;
         }
         renderer.Rig.Calibrate(input.Latest);
         profile.Neutral = renderer.Rig.Neutral;
         Save();
-        Notify($"已校准中性姿势（{DateTime.Now:HH:mm:ss}）", Theme.Accent);
+        Notify($"已校准，{DateTime.Now:HH:mm:ss}。");
     }
 
-    void Notify(string text, Color ink)
-    {
-        notice.Text = text;
-        notice.ForeColor = ink;
-        notice.Visible = true;
-    }
+    void Notify(string text) => notice.Text = text;
 
     void EditMapping()
     {
@@ -855,9 +826,7 @@ internal sealed class StudioForm : Form
         azimuth.Value = (int)MathF.Round(l.Azimuth);
         elevation.Value = (int)MathF.Round(l.Elevation);
         power.Value = (int)MathF.Round(l.Power * 100);
-        color.BackColor = Color.FromArgb(l.Rgb | unchecked((int)0xff000000));
-        color.ForeColor = color.BackColor.GetBrightness() > .5 ? Color.Black : Color.White;
-        color.Text = $"#{l.Rgb & 0xffffff:X6}  ·  点击更改";
+        color.Chosen = Color.FromArgb(l.Rgb | unchecked((int)0xff000000));
         loading = false;
     }
 
@@ -940,7 +909,7 @@ internal sealed class StudioForm : Form
             SetBoneNames("");
         }
         bool compare =
-            input.PreviewVisible
+            input.PreviewArea != null
             && showBones.Checked
             && sample.Stamp != 0
             && ReferenceEquals(preview.Sample, sample);
@@ -967,12 +936,15 @@ internal sealed class StudioForm : Form
         {
             lastStatus = now;
             bool live = sample.Stamp != 0;
-            trackingState.Text = inputActive || live ? input.Status : "未开始 · 在左侧选择输入源后点击「开始」";
-            faceChip.Set(live && m.Face.Length > 0);
-            bodyChip.Set(live && m.Body.Length > 0);
-            leftHandChip.Set(live && m.Hands.Any(h => h.Left));
-            rightHandChip.Set(live && m.Hands.Any(h => !h.Left));
-            trackingDetails.Text = live ? $"推理 {m.Milliseconds:0.0} ms" : "";
+            trackingState.Text = inputActive || live ? input.Status : "未开始输入";
+            faceMark.Set(live && m.Face.Length > 0);
+            bodyMark.Set(live && m.Body.Length > 0);
+            leftHandMark.Set(live && m.Hands.Any(h => h.Left));
+            rightHandMark.Set(live && m.Hands.Any(h => !h.Left));
+            trackingDetails.Text =
+                live ? $"每帧推理 {m.Milliseconds:0} 毫秒"
+                : inputActive ? ""
+                : IdleHint;
         }
     }
 }
@@ -987,30 +959,68 @@ internal sealed class MappingDialog : Form
         Text = "角色绑定";
         ClientSize = new Size(600, 460);
         StartPosition = FormStartPosition.CenterParent;
-        Font = new Font("Microsoft YaHei UI", 9f);
+        Font = Theme.Body();
+        BackColor = Theme.Window;
+        ForeColor = Theme.Label;
+        Padding = new Padding(20);
+        MinimizeBox = MaximizeBox = ShowInTaskbar = false;
+        HandleCreated += (_, _) => Theme.TitleBar(this);
         Load += (_, _) => StudioForm.ScaleForDpi(this);
-        var tabs = new TabControl { Dock = DockStyle.Fill };
+        var tables = new Panel { Dock = DockStyle.Fill };
+        var tabs = new Segmented("骨骼", "表情") { Dock = DockStyle.Top };
+        Controls.Add(tables);
+        Controls.Add(new Panel { Dock = DockStyle.Top, Height = 12 });
         Controls.Add(tabs);
         DataGridView Grid(
-            string name,
             IEnumerable<string> actual,
             Dictionary<string, string> values,
             string[] canonical
         )
         {
-            var tab = new TabPage(name);
-            tabs.TabPages.Add(tab);
             var grid = new DataGridView
             {
                 Dock = DockStyle.Fill,
                 AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
                 AllowUserToAddRows = false,
                 RowHeadersVisible = false,
+                AllowUserToResizeRows = false,
+                EnableHeadersVisualStyles = false,
+                BorderStyle = BorderStyle.None,
+                BackgroundColor = Theme.Group,
+                GridColor = Theme.Separator,
+                CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal,
+                ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None,
+                ColumnHeadersHeight = 34,
+                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
+                EditMode = DataGridViewEditMode.EditOnEnter,
             };
-            tab.Controls.Add(grid);
+            grid.DefaultCellStyle.BackColor = Theme.Group;
+            grid.DefaultCellStyle.ForeColor = Theme.Label;
+            grid.DefaultCellStyle.SelectionBackColor = Theme.Track;
+            grid.DefaultCellStyle.SelectionForeColor = Theme.Label;
+            grid.DefaultCellStyle.Padding = new Padding(8, 0, 8, 0);
+            grid.ColumnHeadersDefaultCellStyle = new(grid.DefaultCellStyle)
+            {
+                BackColor = Theme.Window,
+                ForeColor = Theme.Secondary,
+                SelectionBackColor = Theme.Window,
+                SelectionForeColor = Theme.Secondary,
+            };
+            Load += (_, _) =>
+            {
+                float k = Theme.Dpi(this);
+                grid.ColumnHeadersHeight = (int)(34 * k);
+                foreach (DataGridViewRow row in grid.Rows)
+                    row.Height = (int)(32 * k);
+            };
+            tables.Controls.Add(grid);
             grid.Columns.Add("key", "标准名称");
             grid.Columns[0].ReadOnly = true;
-            var list = new DataGridViewComboBoxColumn { HeaderText = "模型名称" };
+            var list = new DataGridViewComboBoxColumn
+            {
+                HeaderText = "模型名称",
+                FlatStyle = FlatStyle.Flat,
+            };
             list.Items.Add("");
             list.Items.AddRange(actual.Distinct().Order().Cast<object>().ToArray());
             grid.Columns.Add(list);
@@ -1033,9 +1043,8 @@ internal sealed class MappingDialog : Form
                 for (int n = 0; n < 3; n++)
                     names.Add(s + f + (n + (f == "親指" ? 0 : 1)));
         }
-        var b = Grid("骨骼", rig.Model.Bones.Select(x => x.Name), profile.Bones, names.ToArray());
+        var b = Grid(rig.Model.Bones.Select(x => x.Name), profile.Bones, names.ToArray());
         var m = Grid(
-            "表情",
             rig.Model.Morphs.Select(x => x.Name),
             profile.Morphs,
             [
@@ -1052,13 +1061,39 @@ internal sealed class MappingDialog : Form
                 "怒り",
             ]
         );
-        var save = new Button
+        m.Visible = false;
+        tabs.SelectedIndexChanged += (_, _) =>
         {
-            Text = "保存绑定",
-            Dock = DockStyle.Bottom,
-            Height = 38,
+            b.Visible = tabs.SelectedIndex == 0;
+            m.Visible = !b.Visible;
         };
-        Controls.Add(save);
+        // Buttons trail at the bottom, the default one last; Return and Escape trigger them.
+        var save = new PushButton
+        {
+            Text = "存储",
+            Prominent = true,
+            Size = new Size(84, 28),
+        };
+        var cancel = new PushButton
+        {
+            Text = "取消",
+            DialogResult = DialogResult.Cancel,
+            Size = new Size(84, 28),
+            Margin = new Padding(0, 0, 8, 0),
+        };
+        save.Margin = Padding.Empty;
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            FlowDirection = FlowDirection.RightToLeft,
+            Height = 44,
+            Padding = new Padding(0, 16, 0, 0),
+        };
+        buttons.Controls.Add(save);
+        buttons.Controls.Add(cancel);
+        Controls.Add(buttons);
+        AcceptButton = save;
+        CancelButton = cancel;
         save.Click += (_, _) =>
         {
             void Read(DataGridView g, Dictionary<string, string> d)

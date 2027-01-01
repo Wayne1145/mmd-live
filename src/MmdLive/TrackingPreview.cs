@@ -15,7 +15,7 @@ internal sealed class TrackingPreview : Control
         rigPen = new(RigColor, 2f);
     readonly SolidBrush rawDot = new(RawColor),
         rigDot = new(RigColor);
-    readonly SolidBrush panel = new(Color.FromArgb(37, 45, 48));
+    readonly SolidBrush panel = new(Color.FromArgb(0x2A, 0x2A, 0x2D));
     readonly List<(PointF Point, string Name)> hits = [];
     Bitmap? inputImage,
         avatar;
@@ -43,8 +43,8 @@ internal sealed class TrackingPreview : Control
     public TrackingPreview()
     {
         Dock = DockStyle.Fill;
-        BackColor = Color.FromArgb(23, 30, 33);
-        ForeColor = Color.WhiteSmoke;
+        BackColor = Theme.Stage;
+        ForeColor = Theme.OnStage;
         DoubleBuffered = true;
         ResizeRedraw = true;
         AccessibleName = "追踪预览画面";
@@ -90,6 +90,19 @@ internal sealed class TrackingPreview : Control
         Invalidate();
     }
 
+    // The caption rows exist only beside the bones; otherwise the picture takes the whole area.
+    int Header => ShowBones ? (int)(30 * Theme.Dpi(this)) : 0;
+    int Footer => ShowBones ? (int)(32 * Theme.Dpi(this)) : 0;
+    const int Gap = 5;
+
+    int InputWidth => ShowBones ? (int)(ClientSize.Width * .62f) : ClientSize.Width;
+
+    // The input image is fitted into this area. Images that arrive at the fitted size draw fast.
+    Rectangle InputArea =>
+        new(0, Header, InputWidth, Math.Max(1, Height - Header - Footer));
+
+    internal Size InputSize => new(Math.Max(1, InputArea.Width), InputArea.Height);
+
     internal static RectangleF Fit(RectangleF bounds, int w, int h)
     {
         float scale = Math.Min(bounds.Width / w, bounds.Height / h);
@@ -127,7 +140,7 @@ internal sealed class TrackingPreview : Control
         {
             Label(
                 g,
-                "在左侧选择输入源，然后点击「开始」",
+                "没有画面",
                 ClientRectangle,
                 ForeColor,
                 TextFlags | TextFormatFlags.HorizontalCenter
@@ -135,28 +148,22 @@ internal sealed class TrackingPreview : Control
             return;
         }
         bool split = ShowBones;
-        const int header = 29,
-            footer = 31,
-            gap = 5;
-        int leftWidth = split ? (int)(ClientSize.Width * .62f) : ClientSize.Width;
-        RectangleF content = new(
-            0,
-            header,
-            leftWidth,
-            Math.Max(1, Height - header - (split ? footer : 0))
-        );
+        int leftWidth = InputWidth;
+        RectangleF content = InputArea;
         var box = Fit(content, inputImage.Width, inputImage.Height);
+        bool exact = box.Width == inputImage.Width && box.Height == inputImage.Height;
+        if (exact)
+            box.Location = new(MathF.Floor(box.X), MathF.Floor(box.Y));
         var m = Sample.Detected;
-        Label(
-            g,
-            $"输入画面   {m.Width} × {m.Height}",
-            new(8, 0, leftWidth - 12, header),
-            ForeColor
-        );
-        g.InterpolationMode = InterpolationMode.Bilinear;
+        // After a resize the last image is scaled until the next one arrives at the new size.
+        g.InterpolationMode = exact ? InterpolationMode.NearestNeighbor : InterpolationMode.Bilinear;
+        g.CompositingMode = CompositingMode.SourceCopy;
         g.DrawImage(inputImage, box);
+        g.CompositingMode = CompositingMode.SourceOver;
+        g.InterpolationMode = InterpolationMode.Bilinear;
         if (!split)
             return;
+        Label(g, "输入画面", new(8, 0, leftWidth - 12, Header), ForeColor);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         var save = g.Save();
         g.SetClip(box);
@@ -169,16 +176,16 @@ internal sealed class TrackingPreview : Control
             });
         g.Restore(save);
         var right = new RectangleF(
-            leftWidth + gap,
-            header,
-            Math.Max(1, Width - leftWidth - gap),
+            leftWidth + Gap,
+            Header,
+            Math.Max(1, Width - leftWidth - Gap),
             content.Height
         );
         g.FillRectangle(panel, right);
         Label(
             g,
             $"角色    {pose?.Bones.Length ?? 0} 根驱动骨骼",
-            new(right.X + 4, 0, right.Width - 6, header),
+            new(right.X + 4, 0, right.Width - 6, Header),
             RigColor
         );
         if (avatar != null && pose != null)
@@ -211,7 +218,7 @@ internal sealed class TrackingPreview : Control
                     ? $"{aligned}   |   指向橙色骨节查看模型骨名"
                     : "当前帧没有可驱动的骨骼"
             );
-        Label(g, caption, new(8, Height - footer, Width - 12, footer), ForeColor);
+        Label(g, caption, new(8, Height - Footer, Width - 12, Footer), ForeColor);
     }
 
     void DrawRig(Graphics g, RectangleF bounds, Func<Vector3, PointF> map)

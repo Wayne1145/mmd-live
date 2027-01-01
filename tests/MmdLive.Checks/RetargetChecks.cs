@@ -214,7 +214,7 @@ internal static class RetargetChecks
         var rig = new AvatarRig(model);
         using var input = new MotionInput(Rendering.GraphicsAdapter.List().First().Index)
         {
-            PreviewVisible = true,
+            PreviewArea = new(new(still.Width, still.Height)),
         };
         await input.Start(new(SourceKind.Video, file));
         var clock = Stopwatch.StartNew();
